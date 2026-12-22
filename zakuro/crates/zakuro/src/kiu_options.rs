@@ -616,6 +616,33 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
             );
             row(
                 ui,
+                "Air FOV",
+                "Adjusts Field of View in Air Battles and Orbit Bosses (-10° to +30° around KIU's native rail camera FOV). Land Battles, menus, and cutscenes are unaffected.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut settings.air_fov_offset,
+                            kiu_common::AIR_FOV_OFFSET_MIN_DEG..=kiu_common::AIR_FOV_OFFSET_MAX_DEG,
+                        )
+                        .step_by(1.0)
+                        .custom_formatter(|v, _| {
+                            let rounded = v.round();
+                            let approx = 45.0 + rounded;
+                            if rounded.abs() < 0.5 {
+                                "Default (0°)".to_owned()
+                            } else if rounded >= f64::from(kiu_common::AIR_FOV_OFFSET_MAX_DEG) - 0.5 {
+                                format!("+{rounded:.0}° ({approx:.0}° Max)")
+                            } else if rounded > 0.0 {
+                                format!("+{rounded:.0}° ({approx:.0}°)")
+                            } else {
+                                format!("{rounded:.0}° ({approx:.0}°)")
+                            }
+                        }),
+                    )
+                },
+            );
+            row(
+                ui,
                 "Land camera zoom",
                 "Pulls the camera farther behind Pit or zooms closer during Land Battles (75%-175%). Preserves wall/ceiling collision and sniper zoom. Hold Ctrl + Scroll Wheel in battle to adjust live.",
                 |ui| {

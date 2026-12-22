@@ -3710,6 +3710,9 @@ pub struct Settings {
     /// Additive on-foot vertical FOV offset in degrees (`-10..=30`, `0` default = vanilla KIU).
     #[serde(default)]
     pub land_fov_offset: f32,
+    /// Additive Air Battle / Orbit vertical FOV offset in degrees (`-10..=30`, `0` default = vanilla KIU).
+    #[serde(default)]
+    pub air_fov_offset: f32,
     /// When enabled, scrolling the mouse wheel directly zooms the Land Battle camera in/out.
     #[serde(default)]
     pub scroll_wheel_zoom: bool,
@@ -3955,6 +3958,7 @@ impl Default for Settings {
             expand_land_pitch: true,
             land_camera_distance: 1.0,
             land_fov_offset: 0.0,
+            air_fov_offset: 0.0,
             scroll_wheel_zoom: false,
             menu_mouse_hover: false,
             land_camera_mode: default_land_camera_mode(),
@@ -4208,6 +4212,12 @@ impl Settings {
             self.land_fov_offset,
             kiu_common::LAND_FOV_OFFSET_MIN_DEG,
             kiu_common::LAND_FOV_OFFSET_MAX_DEG,
+            0.0,
+        );
+        self.air_fov_offset = clamp_f(
+            self.air_fov_offset,
+            kiu_common::AIR_FOV_OFFSET_MIN_DEG,
+            kiu_common::AIR_FOV_OFFSET_MAX_DEG,
             0.0,
         );
         self.air_aim_speed = clamp_f(self.air_aim_speed, 0.05, 3.0, 0.3);
@@ -4542,6 +4552,8 @@ pub struct ControlsPreset {
     #[serde(default = "default_unit_scale")]
     pub land_camera_distance: f32,
     pub land_fov_offset: f32,
+    #[serde(default)]
+    pub air_fov_offset: f32,
     pub air_manual_barrel_roll: bool,
     pub reposition_dash_lock_on_only: bool,
     #[serde(default, deserialize_with = "or_default")]
@@ -4608,6 +4620,7 @@ impl ControlsPreset {
             expand_land_pitch: s.expand_land_pitch,
             land_camera_distance: s.land_camera_distance,
             land_fov_offset: s.land_fov_offset,
+            air_fov_offset: s.air_fov_offset,
             air_manual_barrel_roll: s.air_manual_barrel_roll,
             reposition_dash_lock_on_only: s.reposition_dash_lock_on_only,
             pad_stick_camera_mode: s.pad_stick_camera_mode,
@@ -4658,6 +4671,7 @@ impl ControlsPreset {
         s.expand_land_pitch = self.expand_land_pitch;
         s.land_camera_distance = self.land_camera_distance;
         s.land_fov_offset = self.land_fov_offset;
+        s.air_fov_offset = self.air_fov_offset;
         s.air_manual_barrel_roll = self.air_manual_barrel_roll;
         s.reposition_dash_lock_on_only = self.reposition_dash_lock_on_only;
         s.pad_stick_camera_mode = self.pad_stick_camera_mode;
@@ -5227,6 +5241,7 @@ mod tests {
         let def = Settings::default();
         assert!((def.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((def.land_fov_offset - 0.0).abs() < 1e-6);
+        assert!((def.air_fov_offset - 0.0).abs() < 1e-6);
         assert!(!def.scroll_wheel_zoom);
         assert!(!def.menu_mouse_hover);
 
@@ -5234,33 +5249,38 @@ mod tests {
         let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
         assert!((legacy.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((legacy.land_fov_offset - 0.0).abs() < 1e-6);
+        assert!((legacy.air_fov_offset - 0.0).abs() < 1e-6);
         assert!(!legacy.scroll_wheel_zoom);
         assert!(!legacy.menu_mouse_hover);
 
         // Out-of-range and NaN TOML values clamp safely.
         let bad = Settings::from_toml_str(
-            "land_camera_distance = 9.0\nland_fov_offset = -99.0\nscroll_wheel_zoom = true\n",
+            "land_camera_distance = 9.0\nland_fov_offset = -99.0\nair_fov_offset = 99.0\nscroll_wheel_zoom = true\n",
         )
         .unwrap();
         assert!((bad.land_camera_distance - kiu_common::LAND_CAMERA_DISTANCE_MAX).abs() < 1e-6);
         assert!((bad.land_fov_offset - kiu_common::LAND_FOV_OFFSET_MIN_DEG).abs() < 1e-6);
+        assert!((bad.air_fov_offset - kiu_common::AIR_FOV_OFFSET_MAX_DEG).abs() < 1e-6);
         assert!(bad.scroll_wheel_zoom);
 
         let nan_vals =
-            Settings::from_toml_str("land_camera_distance = nan\nland_fov_offset = inf\n").unwrap();
+            Settings::from_toml_str("land_camera_distance = nan\nland_fov_offset = inf\nair_fov_offset = nan\n").unwrap();
         assert!((nan_vals.land_camera_distance - 1.0).abs() < 1e-6);
         assert!((nan_vals.land_fov_offset - 0.0).abs() < 1e-6);
+        assert!((nan_vals.air_fov_offset - 0.0).abs() < 1e-6);
 
         // Round-trip serialization preserves explicit custom choices.
         let mut custom = Settings::default();
         custom.land_camera_distance = 1.45;
         custom.land_fov_offset = 14.0;
+        custom.air_fov_offset = 15.0;
         custom.scroll_wheel_zoom = true;
         custom.menu_mouse_hover = true;
         let text = toml::to_string_pretty(&custom).unwrap();
         let loaded = Settings::from_toml_str(&text).unwrap();
         assert!((loaded.land_camera_distance - 1.45).abs() < 1e-6);
         assert!((loaded.land_fov_offset - 14.0).abs() < 1e-6);
+        assert!((loaded.air_fov_offset - 15.0).abs() < 1e-6);
         assert!(loaded.scroll_wheel_zoom);
         assert!(loaded.menu_mouse_hover);
     }

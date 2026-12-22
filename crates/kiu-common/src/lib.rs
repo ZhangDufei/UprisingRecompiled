@@ -18,17 +18,17 @@ pub mod releases;
 pub mod rom;
 
 pub use aot_overrides::{
-    aot_compile_options, default_plugin_state, expand_land_pitch, land_camera_distance,
-    land_fov_offset, movie_active, multiplayer_active, native_60fps_active, native_60fps_wanted,
-    overrides_for, reposition_dash_lock_on_only, reset_60fps_runtime_state, reticle_scale,
-    set_expand_land_pitch, set_land_camera_distance, set_land_fov_offset, set_movie_active,
-    set_multiplayer_active, set_native_60fps_wanted, set_reposition_dash_lock_on_only,
-    set_reticle_scale, set_target_aspect, set_together_active, target_aspect, together_active,
+    air_fov_offset, aot_compile_options, default_plugin_state, expand_land_pitch,
+    land_camera_distance, land_fov_offset, movie_active, multiplayer_active, native_60fps_active,
+    native_60fps_wanted, overrides_for, reposition_dash_lock_on_only, reset_60fps_runtime_state,
+    reticle_scale, set_air_fov_offset, set_expand_land_pitch, set_land_camera_distance,
+    set_land_fov_offset, set_movie_active, set_multiplayer_active, set_native_60fps_wanted,
+    set_reposition_dash_lock_on_only, set_reticle_scale, set_target_aspect, set_together_active,
+    target_aspect, together_active, AIR_FOV_OFFSET_MAX_DEG, AIR_FOV_OFFSET_MIN_DEG,
     CLASSIC_4X3_ASPECT, CONSOLE_ASPECT, KIU_EUR_OVERRIDE_ADDRS, KIU_JPN_OVERRIDE_ADDRS,
-    KIU_USA_OVERRIDE_ADDRS,
-    LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN, LAND_FOV_OFFSET_MAX_DEG,
-    LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN, WIDE_16X10_ASPECT,
-    WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
+    KIU_USA_OVERRIDE_ADDRS, LAND_CAMERA_DISTANCE_MAX, LAND_CAMERA_DISTANCE_MIN,
+    LAND_FOV_OFFSET_MAX_DEG, LAND_FOV_OFFSET_MIN_DEG, RETICLE_SCALE_MAX, RETICLE_SCALE_MIN,
+    WIDE_16X10_ASPECT, WIDE_16X9_ASPECT, WIDE_21X9_ASPECT,
 };
 pub use hints::{
     builtin_hints, canonical_kiu_product_code, canonical_kiu_program_id, default_text_hash,

@@ -62,12 +62,17 @@ pub const LAND_CAMERA_DISTANCE_MAX: f32 = 1.75;
 /// Minimum and maximum additive on-foot vertical FOV offset in degrees (`0.0` = vanilla KIU).
 pub const LAND_FOV_OFFSET_MIN_DEG: f32 = -10.0;
 pub const LAND_FOV_OFFSET_MAX_DEG: f32 = 30.0;
+/// Minimum and maximum additive Air Battle vertical FOV offset in degrees (`0.0` = vanilla KIU).
+pub const AIR_FOV_OFFSET_MIN_DEG: f32 = -10.0;
+pub const AIR_FOV_OFFSET_MAX_DEG: f32 = 30.0;
 /// Minimum and maximum battle 3D targeting reticle scale multipliers (`1.0` = vanilla KIU).
 pub const RETICLE_SCALE_MIN: f32 = 0.50;
 pub const RETICLE_SCALE_MAX: f32 = 1.50;
 
 const LAND_VFOV_MIN_RAD: f32 = 25.0 * std::f32::consts::PI / 180.0;
 const LAND_VFOV_MAX_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+const AIR_VFOV_MIN_RAD: f32 = 25.0 * std::f32::consts::PI / 180.0;
+const AIR_VFOV_MAX_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
 const LAND_DIST_MIN_UNITS: f32 = 2.0;
 const LAND_DIST_MAX_UNITS: f32 = 120.0;
 
@@ -78,7 +83,24 @@ static MULTIPLAYER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIALOG_ACTIVE_TICKS: AtomicU32 = AtomicU32::new(0);
 static LAND_CAMERA_DISTANCE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static LAND_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static AIR_FOV_OFFSET_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static AIR_BATTLE_ACTIVE_TICKS: AtomicU32 = AtomicU32::new(0);
+static AIR_FOV_SMOOTH_DEG_BITS: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static RETICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+#[derive(Clone, Copy, Default)]
+struct AirFovCamSlot {
+    proj: u32,
+    base_fovy_bits: u32,
+    written_fovy_bits: u32,
+}
+
+static AIR_FOV_CAM_SLOTS: std::sync::Mutex<[AirFovCamSlot; 8]> =
+    std::sync::Mutex::new([AirFovCamSlot {
+        proj: 0,
+        base_fovy_bits: 0,
+        written_fovy_bits: 0,
+    }; 8]);
 
 /// Sets the live battle 3D targeting reticle scale multiplier (`0.50..=1.50`, `1.0` default).
 pub fn set_reticle_scale(scale: f32) {
@@ -140,6 +162,73 @@ pub fn land_fov_offset() -> f32 {
         val.clamp(LAND_FOV_OFFSET_MIN_DEG, LAND_FOV_OFFSET_MAX_DEG)
     } else {
         0.0
+    }
+}
+
+/// Sets the live additive Air Battle / Orbit vertical FOV offset in degrees (`-10.0..=30.0`, `0.0` default).
+pub fn set_air_fov_offset(degrees: f32) {
+    let clamped = if degrees.is_finite() {
+        degrees.clamp(AIR_FOV_OFFSET_MIN_DEG, AIR_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    };
+    AIR_FOV_OFFSET_DEG_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the active additive Air Battle / Orbit vertical FOV offset in degrees (`-10.0..=30.0`).
+#[inline]
+pub fn air_fov_offset() -> f32 {
+    let val = f32::from_bits(AIR_FOV_OFFSET_DEG_BITS.load(Ordering::Relaxed));
+    if val.is_finite() {
+        val.clamp(AIR_FOV_OFFSET_MIN_DEG, AIR_FOV_OFFSET_MAX_DEG)
+    } else {
+        0.0
+    }
+}
+
+/// Computes the overridden Air Battle vertical FOV in radians given the game's native
+/// `PerspectiveProjection.fovy` and additive degree offset (`-10.0..=30.0`).
+#[inline]
+pub fn compute_effective_air_fovy(orig_vfov_rad: f32, fov_offset_deg: f32) -> Option<f32> {
+    if fov_offset_deg.is_finite()
+        && fov_offset_deg.abs() > 1e-3
+        && orig_vfov_rad.is_finite()
+        && (0.15..=1.90).contains(&orig_vfov_rad)
+    {
+        Some((orig_vfov_rad + fov_offset_deg.to_radians()).clamp(AIR_VFOV_MIN_RAD, AIR_VFOV_MAX_RAD))
+    } else {
+        None
+    }
+}
+
+fn tick_air_battle_fov() {
+    let mut prev = AIR_BATTLE_ACTIVE_TICKS.load(Ordering::Relaxed);
+    loop {
+        if prev == 0 {
+            break;
+        }
+        match AIR_BATTLE_ACTIVE_TICKS.compare_exchange_weak(
+            prev,
+            prev - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(next) => prev = next,
+        }
+    }
+    let active = prev > 0;
+    let target = if active { air_fov_offset() } else { 0.0 };
+    let cur = f32::from_bits(AIR_FOV_SMOOTH_DEG_BITS.load(Ordering::Relaxed));
+    let next = step_land_camera_smooth(cur, target, true, 0.05);
+    AIR_FOV_SMOOTH_DEG_BITS.store(next.to_bits(), Ordering::Relaxed);
+}
+
+fn reset_air_fov_runtime_state() {
+    AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
+    AIR_FOV_SMOOTH_DEG_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    if let Ok(mut slots) = AIR_FOV_CAM_SLOTS.lock() {
+        *slots = [AirFovCamSlot::default(); 8];
     }
 }
 
@@ -342,6 +431,7 @@ pub fn reset_60fps_runtime_state() {
     if let Ok(mut table) = GROUND_CARRY.lock() {
         table.clear();
     }
+    reset_air_fov_runtime_state();
 }
 
 /// Decrements the guest dialog-active hysteresis counter once per frame and returns
@@ -1104,6 +1194,7 @@ unsafe fn vfp_set_s(ctx: &mut Context, r: usize, mut val: f32) {
 def_override!(fn override_006ea040<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         mem_write32(&mut (*aot_ctx).ctx, GAME_MODE, GAME_ON_FOOT);
+        AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
         call_original(aot_ctx, orig_body, R::ADDRS.fn_on_foot_mode);
     }
 });
@@ -1111,6 +1202,7 @@ def_override!(fn override_006ea040<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 def_override!(fn override_00a3edcc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         mem_write32(&mut (*aot_ctx).ctx, GAME_MODE, GAME_FLYING);
+        AIR_BATTLE_ACTIVE_TICKS.store(4, Ordering::Relaxed);
         call_original(aot_ctx, orig_body, R::ADDRS.fn_flying_mode);
     }
 });
@@ -1438,6 +1530,9 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
             if !on_land {
                 mem_write32(ctx, MAILBOX + 12, GAME_FLYING);
                 LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
+                AIR_BATTLE_ACTIVE_TICKS.store(4, Ordering::Relaxed);
+            } else {
+                AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
             }
 
             if mem_read8(ctx, reticle + 0xD5) == 0 {
@@ -2140,6 +2235,7 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
         }
         let in_vehicle = cam_ok && mem_read8(&mut ec.ctx, cam - 0xFF) != 0xFF;
         mem_write32(&mut ec.ctx, MAILBOX + 12, if in_vehicle { 3 } else { 1 });
+        AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
 
         let mut dist_modified = false;
         if cam_ok {
@@ -2742,6 +2838,56 @@ unsafe fn sync_camera_aspect(ctx: &mut Context, addrs: &KiuAddresses, nw_cam: u3
         }
         dirty = true;
     }
+
+    // Apply Air Battle / Orbit vertical FOV offset to `PerspectiveProjection.fovy` (`proj + 0x10`)
+    // without ever double-adding across repeated calls within the same tick, and restore the
+    // exact game-authored base `fovy` immediately upon exiting Air Battle or zeroing the offset.
+    let air_active = AIR_BATTLE_ACTIVE_TICKS.load(Ordering::Relaxed) > 0
+        && unsafe { mem_read32(ctx, GAME_MODE) } == GAME_FLYING;
+    let eff_air_deg = if air_active {
+        let smooth = f32::from_bits(AIR_FOV_SMOOTH_DEG_BITS.load(Ordering::Relaxed));
+        if smooth.is_finite() { smooth } else { 0.0 }
+    } else {
+        0.0
+    };
+    let cur_fovy = unsafe { read_f32(ctx, proj + 0x10) };
+    let cur_fovy_bits = cur_fovy.to_bits();
+    if let Ok(mut slots) = AIR_FOV_CAM_SLOTS.lock() {
+        let slot_idx = slots
+            .iter()
+            .position(|s| s.proj == proj)
+            .or_else(|| slots.iter().position(|s| s.proj == 0))
+            .unwrap_or(0);
+        let slot = &mut slots[slot_idx];
+        let base_fovy = if slot.proj == proj
+            && slot.written_fovy_bits != 0
+            && cur_fovy_bits == slot.written_fovy_bits
+        {
+            f32::from_bits(slot.base_fovy_bits)
+        } else {
+            cur_fovy
+        };
+        if let Some(want_fovy) = compute_effective_air_fovy(base_fovy, eff_air_deg) {
+            slot.proj = proj;
+            slot.base_fovy_bits = base_fovy.to_bits();
+            slot.written_fovy_bits = want_fovy.to_bits();
+            if (cur_fovy - want_fovy).abs() > 1e-4 {
+                unsafe {
+                    mem_write32(ctx, proj + 0x10, want_fovy.to_bits());
+                }
+                dirty = true;
+            }
+        } else if slot.proj == proj && slot.written_fovy_bits != 0 {
+            if cur_fovy_bits == slot.written_fovy_bits && (cur_fovy - base_fovy).abs() > 1e-4 {
+                unsafe {
+                    mem_write32(ctx, proj + 0x10, base_fovy.to_bits());
+                }
+                dirty = true;
+            }
+            *slot = AirFovCamSlot::default();
+        }
+    }
+
     let flags = unsafe { mem_read32(ctx, nw_cam + 0x08) };
     if !dirty && (flags & 0x20) != 0 {
         let cached_fovy = unsafe { read_f32(ctx, nw_cam + 0x11C) };
@@ -3729,6 +3875,11 @@ unsafe fn call_guest_fn_with_budget(
 def_override!(fn override_0060dc7c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ec = &mut *aot_ctx;
+        if AIR_BATTLE_ACTIVE_TICKS.load(Ordering::Relaxed) > 0
+            && mem_read32(&mut ec.ctx, GAME_MODE) == GAME_FLYING
+        {
+            AIR_BATTLE_ACTIVE_TICKS.store(4, Ordering::Relaxed);
+        }
         let pause_mgr = ec.ctx.r[0];
         let pad_dir = ec.ctx.r[2] as i32;
         let real_touch_held = ec.ctx.r[3];
@@ -4550,6 +4701,7 @@ unsafe fn apply_frame_policy<R: KiuRegion>(ctx: &mut Context, present: u32) {
             mem_write32(ctx, present.wrapping_add(0x54), if active { 1 } else { 2 });
         }
     }
+    tick_air_battle_fov();
 }
 
 /// Exact port of Darkshade's `finish296` (`new3ds_60fps_v296.c`): completes a nearly-finished
@@ -5922,6 +6074,81 @@ mod tests {
         let (d_lo, f_lo) = compute_effective_land_camera(2.0, 28.0_f32.to_radians(), 0.75, -10.0, 0.0);
         assert!((d_lo.unwrap() - LAND_DIST_MIN_UNITS).abs() < 1e-5);
         assert!((f_lo.unwrap() - LAND_VFOV_MIN_RAD).abs() < 1e-5);
+    }
+
+    #[test]
+    fn air_fov_atomics_and_projection_sync_never_double_add_and_restore_cleanly() {
+        let _guard = TEST_60FPS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_air = air_fov_offset();
+        let prev_aspect = target_aspect();
+        reset_air_fov_runtime_state();
+        set_target_aspect(WIDE_16X9_ASPECT);
+
+        set_air_fov_offset(60.0);
+        assert!((air_fov_offset() - AIR_FOV_OFFSET_MAX_DEG).abs() < 1e-6);
+        set_air_fov_offset(-30.0);
+        assert!((air_fov_offset() - AIR_FOV_OFFSET_MIN_DEG).abs() < 1e-6);
+        set_air_fov_offset(f32::NAN);
+        assert!((air_fov_offset() - 0.0).abs() < 1e-6);
+
+        let base_fovy = 45.0_f32.to_radians();
+        assert_eq!(compute_effective_air_fovy(base_fovy, 0.0), None);
+        let widened = compute_effective_air_fovy(base_fovy, 15.0).unwrap();
+        assert!((widened - 60.0_f32.to_radians()).abs() < 1e-5);
+
+        // Simulate repeated `sync_camera_aspect` calls during Air Battle.
+        let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+        let mut backing = vec![0u8; 0x1000];
+        let mut mailbox = vec![0u8; 0x1000];
+        let base_va: u32 = 0x0800_0000;
+        pages[(base_va >> 12) as usize] = backing.as_mut_ptr();
+        pages[(MAILBOX >> 12) as usize] = mailbox.as_mut_ptr();
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        ctx.read_pages = pages.as_ptr();
+        ctx.write_pages = pages.as_ptr();
+
+        let nw_cam = base_va + 0x100;
+        let proj = base_va + 0x300;
+        unsafe {
+            mem_write32(&mut ctx, GAME_MODE, GAME_FLYING);
+            mem_write32(&mut ctx, nw_cam + 0x04, proj);
+            mem_write32(&mut ctx, nw_cam + 0x08, NW_CAM_PROJ_CACHE_MASK);
+            mem_write32(&mut ctx, proj, JPN_ADDRS.perspective_proj_vtable);
+            mem_write32(&mut ctx, proj + 0x10, base_fovy.to_bits());
+            mem_write32(&mut ctx, proj + 0x14, WIDE_16X9_ASPECT.to_bits());
+
+            set_air_fov_offset(15.0);
+            AIR_BATTLE_ACTIVE_TICKS.store(4, Ordering::Relaxed);
+            AIR_FOV_SMOOTH_DEG_BITS.store(15.0_f32.to_bits(), Ordering::Relaxed);
+
+            // Call multiple times per frame: FOV must apply once and never accumulate.
+            sync_camera_aspect(&mut ctx, &JPN_ADDRS, nw_cam);
+            let f1 = read_f32(&mut ctx, proj + 0x10);
+            assert!((f1 - 60.0_f32.to_radians()).abs() < 1e-5);
+            assert_eq!(mem_read32(&mut ctx, nw_cam + 0x08) & NW_CAM_PROJ_CACHE_MASK, 0);
+
+            mem_write32(&mut ctx, nw_cam + 0x08, NW_CAM_PROJ_CACHE_MASK);
+            sync_camera_aspect(&mut ctx, &JPN_ADDRS, nw_cam);
+            let f2 = read_f32(&mut ctx, proj + 0x10);
+            assert!((f2 - 60.0_f32.to_radians()).abs() < 1e-5);
+
+            // Live slider change from +15° to +20° rebases from original 45° -> 65°.
+            AIR_FOV_SMOOTH_DEG_BITS.store(20.0_f32.to_bits(), Ordering::Relaxed);
+            sync_camera_aspect(&mut ctx, &JPN_ADDRS, nw_cam);
+            let f3 = read_f32(&mut ctx, proj + 0x10);
+            assert!((f3 - 65.0_f32.to_radians()).abs() < 1e-5);
+
+            // Exiting Air Battle immediately restores exact base_fovy (45°).
+            mem_write32(&mut ctx, GAME_MODE, GAME_ON_FOOT);
+            AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
+            sync_camera_aspect(&mut ctx, &JPN_ADDRS, nw_cam);
+            let restored = read_f32(&mut ctx, proj + 0x10);
+            assert!((restored - base_fovy).abs() < 1e-5);
+        }
+
+        reset_air_fov_runtime_state();
+        set_air_fov_offset(prev_air);
+        set_target_aspect(prev_aspect);
     }
 
     #[test]

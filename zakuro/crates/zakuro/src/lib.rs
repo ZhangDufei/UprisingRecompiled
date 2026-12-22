@@ -3231,6 +3231,7 @@ impl ApplicationHandler for App {
                 kiu_common::set_reposition_dash_lock_on_only(self.settings.reposition_dash_lock_on_only);
                 kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
                 kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
+                kiu_common::set_air_fov_offset(self.settings.air_fov_offset);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -7244,6 +7245,7 @@ impl App {
         kiu_common::set_reposition_dash_lock_on_only(self.settings.reposition_dash_lock_on_only);
         kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
+        kiu_common::set_air_fov_offset(self.settings.air_fov_offset);
         self.apply_volume();
         self.apply_layout();
         self.sync_button_prompts();

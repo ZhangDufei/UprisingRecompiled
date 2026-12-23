@@ -24,6 +24,14 @@
 //     on the left (`wx ≈ 6..228`) and either chroma-keyed `#00FFFF` `YES / NO` pills +
 //     bottom-left `Back` (`pad0 < 1.5`) or a gilded 4:3 framed card (`180x135` at
 //     `(238, 37)`) for Birthday Entry (`pad0 == 2`) & Notice dialogs (`pad0 == 3`).
+//   layout_kind == 7 (UnifiedMenu — Modern 16:9 Single-Screen Stage for all remaining menus):
+//     pad0 < 0.5  -> Unified Split Stage: smooth bilinearly-interpolated 16:9 ambient palette
+//                    backdrop with aligned 5:3 Top Showcase (`229.0x137.4`) and 4:3 Bottom
+//                    Control Deck (`183.2x137.4`) in matching gilded Kid Icarus frames.
+//     pad0 < 1.5  -> Focus Overlay: full-bleed 16:9 Top Screen (dimmed softly in the center
+//                    while keeping top header and bottom description strip bright) with a
+//                    centered gilded 4:3 interactive card (`236x177` at `(95.33, 22)`).
+//     pad0 >= 1.5 -> Peek Top (`H` key): unobstructed full-bleed 16:9 Top Screen.
 // Compiled via naga (glsl-in -> spv-out):
 //   binding 0: top_screen (SAMPLED_IMAGE)
 //   binding 1: bot_screen (SAMPLED_IMAGE)
@@ -119,9 +127,21 @@ vec3 sample_bot(vec2 local_uv, vec2 local_duv) {
     return sum / float(taps.x * taps.y);
 }
 
+vec3 sample_top_fast(vec2 local_uv) {
+    vec2 at = clamp(crop.top_area.xy + local_uv * crop.top_area.zw, crop.top_bounds.xy, crop.top_bounds.zw);
+    return textureLod(sampler2D(top_screen, screen_sampler), at, 0.0).rgb;
+}
+
 vec3 sample_bot_fast(vec2 local_uv) {
     vec2 at = clamp(crop.bot_area.xy + local_uv * crop.bot_area.zw, crop.bot_bounds.xy, crop.bot_bounds.zw);
     return textureLod(sampler2D(bot_screen, screen_sampler), at, 0.0).rgb;
+}
+
+float rounded_box_sdf(vec2 p, vec2 bmin, vec2 bsize, float r) {
+    vec2 center = bmin + 0.5 * bsize;
+    vec2 half_sz = 0.5 * bsize;
+    vec2 q = abs(p - center) - (half_sz - vec2(r));
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
 
@@ -403,6 +423,180 @@ void main() {
                 : (dp / card_size);
             vec3 card_col = sample_bot(buv, bduv);
             col = mix(col, card_col, card_mask);
+        }
+
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 7) {
+        // UnifiedMenu (Modern 16:9 Single-Screen Stage replacing dual-screen LargeTop fallback):
+        //   pad0 < 0.5  -> Split Stage (unobstructed Top Showcase + Bottom Control Deck)
+        //   pad0 < 1.5  -> Focus Overlay (full-bleed 16:9 Top + centered gilded Bottom modal)
+        //   pad0 >= 1.5 -> Peek Top (unobstructed full-bleed 16:9 Top Screen via H key)
+        if (crop.pad0 >= 1.5) {
+            colour = vec4(clamp(sample_top(uv, duv), 0.0, 1.0), 1.0);
+            return;
+        }
+
+        float top_luma = max(
+            max3(sample_top_fast(vec2(0.5, 0.5))),
+            max(max3(sample_top_fast(vec2(0.18, 0.22))), max3(sample_top_fast(vec2(0.82, 0.78))))
+        );
+        float bot_luma = max(
+            max3(sample_bot_fast(vec2(0.5, 0.5))),
+            max(max3(sample_bot_fast(vec2(0.18, 0.22))), max3(sample_bot_fast(vec2(0.82, 0.78))))
+        );
+        float fade = smoothstep(0.015, 0.11, max(top_luma, bot_luma));
+        float aa = max(dp.x, dp.y) * 0.75;
+
+        if (crop.pad0 >= 0.5) {
+            // Focus Overlay: full-bleed 16:9 top screen gently dimmed in the mid-band behind a huge
+            // 4:3 interactive card (`236x177`), keeping both the top header (`y < 20`) and KIU's
+            // bottom description bar (`y >= 200`) crisp and legible.
+            vec3 col = sample_top(uv, duv);
+            float top_keep = 1.0 - smoothstep(15.0, 22.0, p.y);
+            float desc_keep = smoothstep(198.0, 204.0, p.y);
+            float dim_factor = mix(0.60, 0.88, top_keep);
+            dim_factor = mix(dim_factor, 0.96, desc_keep);
+            col = mix(col, col * dim_factor, fade);
+
+            vec2 card_size = vec2(236.0, 177.0);
+            vec2 card_min = vec2((W - card_size.x) * 0.5, 22.0);
+            float radius = 4.0;
+            float dist = rounded_box_sdf(p, card_min, card_size, radius);
+            float sdist = rounded_box_sdf(p - vec2(0.0, 3.0), card_min, card_size, radius) - 3.0;
+            if (sdist > 0.0 && sdist < 12.0) {
+                float shadow = (1.0 - smoothstep(0.0, 12.0, sdist)) * 0.62 * fade;
+                col *= (1.0 - shadow);
+            }
+
+            float rim_mask = (1.0 - smoothstep(2.8 - aa, 2.8 + aa, dist)) * fade;
+            if (rim_mask > 0.0) {
+                col = mix(col, vec3(0.09, 0.06, 0.05), rim_mask * 0.94);
+            }
+            float gold_mask = (1.0 - smoothstep(2.0 - aa, 2.0 + aa, dist)) * fade;
+            if (gold_mask > 0.0) {
+                float sheen = clamp((p.y - card_min.y) / card_size.y, 0.0, 1.0);
+                vec3 gold_col = mix(vec3(0.96, 0.86, 0.54), vec3(0.74, 0.58, 0.25), sheen);
+                col = mix(col, gold_col, gold_mask);
+            }
+            float inset_mask = (1.0 - smoothstep(0.65 - aa, 0.65 + aa, dist)) * fade;
+            if (inset_mask > 0.0) {
+                col = mix(col, vec3(0.11, 0.08, 0.06), inset_mask);
+            }
+            float card_mask = 1.0 - smoothstep(-aa, aa, dist);
+            if (card_mask > 0.0) {
+                vec2 buv = clamp((p - card_min) / card_size, vec2(0.0), vec2(1.0));
+                vec2 bduv = dp / card_size;
+                col = mix(col, sample_bot(buv, bduv), card_mask);
+            }
+            colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+            return;
+        }
+
+        // Split Stage: velvety zero-echo ambient 16:9 gradient derived from a 3x3 macro
+        // palette sample of the active menu + aligned unstretched 5:3 Top Showcase (`229.0x137.4`)
+        // and 4:3 Interactive Deck (`183.2x137.4`) with crisp center filigree divider.
+        vec3 p_tl = sample_top_fast(vec2(0.16, 0.18));
+        vec3 p_tc = sample_top_fast(vec2(0.50, 0.18));
+        vec3 p_tr = sample_top_fast(vec2(0.84, 0.18));
+        vec3 p_ml = sample_top_fast(vec2(0.16, 0.50));
+        vec3 p_mc = sample_top_fast(vec2(0.50, 0.50));
+        vec3 p_mr = sample_top_fast(vec2(0.84, 0.50));
+        vec3 p_bl = sample_top_fast(vec2(0.16, 0.80));
+        vec3 p_bc = sample_top_fast(vec2(0.50, 0.80));
+        vec3 p_br = sample_top_fast(vec2(0.84, 0.80));
+        float wx0 = clamp(1.0 - uv.x * 2.0, 0.0, 1.0);
+        float wx2 = clamp(uv.x * 2.0 - 1.0, 0.0, 1.0);
+        float wx1 = 1.0 - wx0 - wx2;
+        vec3 row_t = p_tl * wx0 + p_tc * wx1 + p_tr * wx2;
+        vec3 row_m = p_ml * wx0 + p_mc * wx1 + p_mr * wx2;
+        vec3 row_b = p_bl * wx0 + p_bc * wx1 + p_br * wx2;
+        float wy0 = clamp(1.0 - uv.y * 2.0, 0.0, 1.0);
+        float wy2 = clamp(uv.y * 2.0 - 1.0, 0.0, 1.0);
+        float wy1 = 1.0 - wy0 - wy2;
+        vec3 ambient = row_t * wy0 + row_m * wy1 + row_b * wy2;
+        vec3 global_avg = (p_tl + p_tc + p_tr + p_ml + p_mc + p_mr + p_bl + p_bc + p_br) / 9.0;
+        vec3 smooth_amb = mix(global_avg, ambient, 0.58);
+        float amb_luma = dot(smooth_amb, vec3(0.299, 0.587, 0.114));
+        vec3 bg_tinted = mix(vec3(amb_luma), smooth_amb, 0.80) * 0.34 + vec3(0.032, 0.025, 0.020);
+        vec2 vig_d = (uv - vec2(0.5)) * vec2(1.15, 1.10);
+        float vig = clamp(1.0 - 0.44 * dot(vig_d, vig_d), 0.38, 1.0);
+        vec3 col = bg_tinted * vig * fade;
+
+        // Subtle antique-gold horizontal stage filigree rails, diamond nodes, & vertical divider.
+        float seam_x = 236.25;
+        float horiz_fade = smoothstep(0.0, 0.12, uv.x) * (1.0 - smoothstep(0.88, 1.0, uv.x));
+        float rail_top = (1.0 - smoothstep(0.0, 0.70 + aa, abs(p.y - 40.5))) * horiz_fade * 0.40 * fade;
+        float rail_bot = (1.0 - smoothstep(0.0, 0.70 + aa, abs(p.y - 199.5))) * horiz_fade * 0.40 * fade;
+        float vert_fade = smoothstep(51.3, 70.0, p.y) * (1.0 - smoothstep(170.0, 188.7, p.y));
+        float rail_mid = (1.0 - smoothstep(0.0, 0.55 + aa, abs(p.x - seam_x))) * vert_fade * 0.50 * fade;
+        float d_top = abs(p.x - seam_x) + abs(p.y - 40.5);
+        float d_bot = abs(p.x - seam_x) + abs(p.y - 199.5);
+        float node_accent = (1.0 - smoothstep(2.3 - aa, 2.3 + aa, min(d_top, d_bot))) * 0.75 * fade;
+        vec3 filigree = vec3(0.90, 0.77, 0.44);
+        col = mix(col, filigree, clamp(rail_top + rail_bot + rail_mid + node_accent, 0.0, 0.78));
+
+        // Left Pane: native 5:3 Top Showcase (`229.0 x 137.4` at `(4.0, 51.3)`).
+        vec2 top_min = vec2(4.0, 51.3);
+        vec2 top_size = vec2(229.0, 137.4);
+        float radius = 3.5;
+        float tdist = rounded_box_sdf(p, top_min, top_size, radius);
+        float tsdist = rounded_box_sdf(p - vec2(0.0, 2.5), top_min, top_size, radius) - 2.5;
+        if (tsdist > 0.0 && tsdist < 10.0) {
+            float shadow = (1.0 - smoothstep(0.0, 10.0, tsdist)) * 0.54 * fade;
+            col *= (1.0 - shadow);
+        }
+        float trim_mask = (1.0 - smoothstep(2.1 - aa, 2.1 + aa, tdist)) * fade;
+        if (trim_mask > 0.0) {
+            col = mix(col, vec3(0.08, 0.06, 0.05), trim_mask * 0.94);
+        }
+        float tgold_mask = (1.0 - smoothstep(1.45 - aa, 1.45 + aa, tdist)) * fade;
+        if (tgold_mask > 0.0) {
+            float sheen = clamp((p.y - top_min.y) / top_size.y, 0.0, 1.0);
+            vec3 gold_col = mix(vec3(0.95, 0.84, 0.52), vec3(0.70, 0.54, 0.24), sheen);
+            col = mix(col, gold_col, tgold_mask);
+        }
+        float tinset_mask = (1.0 - smoothstep(0.45 - aa, 0.45 + aa, tdist)) * fade;
+        if (tinset_mask > 0.0) {
+            col = mix(col, vec3(0.10, 0.08, 0.06), tinset_mask);
+        }
+        float tcard_mask = 1.0 - smoothstep(-aa, aa, tdist);
+        if (tcard_mask > 0.0) {
+            vec2 tuv = clamp((p - top_min) / top_size, vec2(0.0), vec2(1.0));
+            vec2 tduv = dp / top_size;
+            col = mix(col, sample_top(tuv, tduv), tcard_mask);
+        }
+
+        // Right Pane: native 4:3 Interactive Bottom Deck (`183.2 x 137.4` at `(239.5, 51.3)`).
+        vec2 bot_min = vec2(239.5, 51.3);
+        vec2 bot_size = vec2(183.2, 137.4);
+        float bdist = rounded_box_sdf(p, bot_min, bot_size, radius);
+        float bsdist = rounded_box_sdf(p - vec2(0.0, 2.5), bot_min, bot_size, radius) - 2.5;
+        if (bsdist > 0.0 && bsdist < 10.0) {
+            float shadow = (1.0 - smoothstep(0.0, 10.0, bsdist)) * 0.54 * fade;
+            col *= (1.0 - shadow);
+        }
+        float brim_mask = (1.0 - smoothstep(2.1 - aa, 2.1 + aa, bdist)) * fade;
+        if (brim_mask > 0.0) {
+            col = mix(col, vec3(0.08, 0.06, 0.05), brim_mask * 0.94);
+        }
+        float bgold_mask = (1.0 - smoothstep(1.45 - aa, 1.45 + aa, bdist)) * fade;
+        if (bgold_mask > 0.0) {
+            float sheen = clamp((p.y - bot_min.y) / bot_size.y, 0.0, 1.0);
+            vec3 gold_col = mix(vec3(0.98, 0.89, 0.58), vec3(0.77, 0.61, 0.28), sheen);
+            col = mix(col, gold_col, bgold_mask);
+        }
+        float binset_mask = (1.0 - smoothstep(0.45 - aa, 0.45 + aa, bdist)) * fade;
+        if (binset_mask > 0.0) {
+            col = mix(col, vec3(0.10, 0.08, 0.06), binset_mask);
+        }
+        float bcard_mask = 1.0 - smoothstep(-aa, aa, bdist);
+        if (bcard_mask > 0.0) {
+            vec2 buv = clamp((p - bot_min) / bot_size, vec2(0.0), vec2(1.0));
+            vec2 bduv = dp / bot_size;
+            col = mix(col, sample_bot(buv, bduv), bcard_mask);
         }
 
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);

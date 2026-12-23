@@ -77,6 +77,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::Pause
                 | ScreenLayout::Together
                 | ScreenLayout::NewFileProfile
+                | ScreenLayout::UnifiedMenu
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -313,6 +314,28 @@ pub fn read_guest_pause_state(memory: &mut Memory) -> Option<u8> {
 /// Presenter pause sub-state value indicating the user hid the composited pause
 /// bottom screen (`H` key on PC) to inspect the unobstructed 16:9 top screen.
 pub const PAUSE_SUB_HIDDEN: u8 = 10;
+
+/// Sub-states for `ScreenLayout::UnifiedMenu` (`present_hub.frag` `layout_kind == 7`).
+/// - `0`: Split Stage (full-bleed blurred 16:9 atmospheric backdrop + aligned 16:9 Top Showcase
+///   on the left and 4:3 Interactive Bottom Deck on the right — zero obstruction).
+/// - `1`: Focus Overlay (full-bleed 16:9 Top Screen + centered gilded `240x180` Bottom Card
+///   leaving KIU's bottom description bar visible).
+/// - `2`: Peek Top (`H` key — unobstructed full-bleed 16:9 Top Screen).
+pub const UNIFIED_SUB_SPLIT: u8 = 0;
+pub const UNIFIED_SUB_OVERLAY: u8 = 1;
+pub const UNIFIED_SUB_PEEK_TOP: u8 = 2;
+
+/// `ScreenLayout::UnifiedMenu` Split Stage bottom-deck rectangle in `426.66666 x 240` space.
+pub const UNIFIED_SPLIT_BOT_X: f32 = 239.5;
+pub const UNIFIED_SPLIT_BOT_Y: f32 = 51.3;
+pub const UNIFIED_SPLIT_BOT_W: f32 = 183.2;
+pub const UNIFIED_SPLIT_BOT_H: f32 = 137.4;
+
+/// `ScreenLayout::UnifiedMenu` Focus Overlay bottom-card rectangle in `426.66666 x 240` space.
+pub const UNIFIED_OVERLAY_BOT_X: f32 = (426.66666 - 236.0) * 0.5;
+pub const UNIFIED_OVERLAY_BOT_Y: f32 = 22.0;
+pub const UNIFIED_OVERLAY_BOT_W: f32 = 236.0;
+pub const UNIFIED_OVERLAY_BOT_H: f32 = 177.0;
 
 /// Sub-states for `ScreenLayout::Together` (`present_hub.frag` `layout_kind == 5`).
 pub const TOGETHER_SUB_ROOT: u8 = 0;
@@ -965,6 +988,87 @@ pub fn touch_on_profile(
 }
 
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
+/// onto the 3DS bottom screen (`320 x 240`) for `ScreenLayout::UnifiedMenu`,
+/// inverting `present_hub.frag` (`layout_kind == 7`) for Split (`0`), Overlay (`1`),
+/// and Peek Top (`2`).
+pub fn touch_on_unified(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    unified_sub: u8,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    touch_on_unified_inner(win_w, win_h, top_width, integer, unified_sub, x, y, false)
+}
+
+/// Clamped variant of [`touch_on_unified`] used during an active mouse drag that
+/// began inside the interactive card (scrollbars, Offering Heart sliders, 3D Idol
+/// rotation pads) so dragging past the card rim clamps cleanly instead of dropping.
+pub fn touch_on_unified_clamped(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    unified_sub: u8,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    touch_on_unified_inner(win_w, win_h, top_width, integer, unified_sub, x, y, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn touch_on_unified_inner(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    unified_sub: u8,
+    x: f32,
+    y: f32,
+    clamp_edges: bool,
+) -> Option<(u16, u16)> {
+    if unified_sub >= UNIFIED_SUB_PEEK_TOP {
+        return None;
+    }
+    let (_, bottom_vp) =
+        zakuro_gpu::layout(win_w, win_h, ScreenLayout::UnifiedMenu, top_width, integer);
+    let bottom = bottom_vp?;
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !clamp_edges && (!(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v)) {
+        return None;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    let (card_x0, card_y0, card_w, card_h) = if unified_sub == UNIFIED_SUB_OVERLAY {
+        (
+            UNIFIED_OVERLAY_BOT_X,
+            UNIFIED_OVERLAY_BOT_Y,
+            UNIFIED_OVERLAY_BOT_W,
+            UNIFIED_OVERLAY_BOT_H,
+        )
+    } else {
+        (
+            UNIFIED_SPLIT_BOT_X,
+            UNIFIED_SPLIT_BOT_Y,
+            UNIFIED_SPLIT_BOT_W,
+            UNIFIED_SPLIT_BOT_H,
+        )
+    };
+    let lx = (wx - card_x0) / card_w;
+    let ly = (wy - card_y0) / card_h;
+    if clamp_edges || ((0.0..1.0).contains(&lx) && (0.0..1.0).contains(&ly)) {
+        return Some((
+            (lx.clamp(0.0, 1.0) * 320.0).clamp(0.0, 319.0) as u16,
+            (ly.clamp(0.0, 1.0) * 240.0).clamp(0.0, 239.0) as u16,
+        ));
+    }
+    None
+}
+
+/// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto the 3DS bottom screen (`320 x 240`), inverting each KIU 16:9 merged
 /// hub shader's exact layout transform.
 ///
@@ -986,6 +1090,10 @@ pub fn touch_on_bottom(
 
     if layout == ScreenLayout::NewFileProfile {
         return touch_on_profile(win_w, win_h, top_width, integer, pause_sub.max(1), x, y);
+    }
+
+    if layout == ScreenLayout::UnifiedMenu {
+        return touch_on_unified(win_w, win_h, top_width, integer, pause_sub, x, y);
     }
 
     if layout == ScreenLayout::Pause {
@@ -1362,6 +1470,7 @@ pub struct PostFrame {
     pub on_pause: bool,
     pub pause_state: Option<u8>,
     pub profile_state: Option<u8>,
+    pub unified_state: Option<u8>,
     pub file_modal: bool,
     pub how_to_play: Option<HowToPlayMode>,
     pub chapter_title_right: Option<f32>,
@@ -1388,6 +1497,10 @@ pub struct KiuUiState {
     pub pause_sub: u8,
     /// Whether the user hid the composited pause bottom screen (`H` key) during the current pause.
     pub pause_hidden: bool,
+    /// User-preferred view mode for `ScreenLayout::UnifiedMenu` (`false` = Split Stage, `true` = Focus Overlay).
+    pub unified_overlay: bool,
+    /// Whether the user pressed `H` in `ScreenLayout::UnifiedMenu` to peek unobstructed full-bleed Top Screen.
+    pub unified_hidden: bool,
     /// Active Together / Multiplayer screen sub-state (`0..=10`).
     pub together_sub: u8,
     /// True while KIU's live guest state is the Together Practice Range waiting room (`sub 7`),
@@ -1440,6 +1553,8 @@ impl KiuUiState {
             weapon_sub: 0,
             pause_sub: 0,
             pause_hidden: false,
+            unified_overlay: false,
+            unified_hidden: false,
             together_sub: 0,
             in_together_practice: false,
             together_modal: false,
@@ -1486,16 +1601,47 @@ impl KiuUiState {
     }
 
     /// Toggles visibility of the composited pause bottom screen while paused,
-    /// or toggles compact team HP strips during Live Multiplayer Combat.
+    /// toggles compact team HP strips during Live Multiplayer Combat, or toggles
+    /// unobstructed 16:9 Top Screen peek on `ScreenLayout::UnifiedMenu`.
     pub fn toggle_pause_bottom(&mut self) -> bool {
         if self.layout == ScreenLayout::Pause {
             self.pause_hidden = !self.pause_hidden;
+            true
+        } else if self.layout == ScreenLayout::UnifiedMenu {
+            self.unified_hidden = !self.unified_hidden;
             true
         } else if self.layout == ScreenLayout::Together && self.together_sub == TOGETHER_SUB_MATCH_HUD {
             self.together_hide_teams = !self.together_hide_teams;
             true
         } else {
             false
+        }
+    }
+
+    /// Toggles `ScreenLayout::UnifiedMenu` between Split Stage (zero-obstruction
+    /// Top + Bottom side-by-side) and Focus Overlay (centered gilded modal card).
+    /// Also un-hides the panel if Peek Top (`H`) was active.
+    pub fn toggle_unified_mode(&mut self) -> bool {
+        if self.layout == ScreenLayout::UnifiedMenu {
+            if self.unified_hidden {
+                self.unified_hidden = false;
+            } else {
+                self.unified_overlay = !self.unified_overlay;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Presenter sub-state for `ScreenLayout::UnifiedMenu`.
+    pub fn effective_unified_sub(&self) -> u8 {
+        if self.unified_hidden {
+            UNIFIED_SUB_PEEK_TOP
+        } else if self.unified_overlay {
+            UNIFIED_SUB_OVERLAY
+        } else {
+            UNIFIED_SUB_SPLIT
         }
     }
 
@@ -1685,10 +1831,16 @@ impl KiuUiState {
             || on_together_play
             || (self.bottom.played && !in_frontend_menu && !on_special_pre);
         let on_tutorial_movie = how_to_play.is_some() || (in_battle && !res_battle);
+        let on_unmerged_menu_pre = !in_battle
+            && !on_title_pre
+            && !on_special_pre
+            && !on_pause
+            && !on_tutorial_movie
+            && (self.layout == ScreenLayout::UnifiedMenu || self.bottom.menu_override);
         let bottom_shown = self.bottom.update(
             toggle_bottom_pressed,
             effective_said,
-            on_special_pre || on_together_hud,
+            on_special_pre || on_together_hud || on_unmerged_menu_pre,
             on_pause,
             on_tutorial_movie,
             in_frontend_menu || on_together_menu_pre,
@@ -1877,21 +2029,31 @@ impl KiuUiState {
             }
         } else if !pre.bottom_shown || bottom_blank {
             ScreenLayout::TopOnly
+        } else if !in_battle
+            && supports_merged_hubs
+            && !self.bottom.menu_override
+            && !self.bottom.tutorial_override
+        {
+            ScreenLayout::UnifiedMenu
         } else {
             ScreenLayout::LargeTop
         };
 
-        // Debounce automatic fallbacks from single-screen layouts into dual-screen `LargeTop`
+        // Debounce automatic fallbacks from single-screen layouts into `UnifiedMenu` / `LargeTop`
         // so brief hub-handoff / fade-out / `solo_pending_active` gaps stay in clean 16:9
-        // `TopOnly` instead of flashing side-by-side dual screens. While KIU's SceneManager
+        // `TopOnly` instead of flashing fallback screens. While KIU's SceneManager
         // is mid-load (`GuestFlowKind::Transition`, `active_flow == 0` — e.g. launching a
-        // chapter from Fiend's Cauldron), no genuine dual-screen menu (`Vault`, `Options`,
+        // chapter from Fiend's Cauldron), no genuine secondary menu (`Vault`, `Options`,
         // `Continue?`) is loaded yet, so hold `TopOnly` across the entire load instead of
         // letting the 8-frame debounce expire mid-transition!
         const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
         let guest_flow_post = read_guest_flow_kind(memory);
-        let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
-            let bypass = self.layout == ScreenLayout::LargeTop
+        let is_fallback_layout = matches!(
+            raw_desired_layout,
+            ScreenLayout::LargeTop | ScreenLayout::UnifiedMenu
+        );
+        let desired_layout = if is_fallback_layout {
+            let bypass = matches!(self.layout, ScreenLayout::LargeTop | ScreenLayout::UnifiedMenu)
                 || !supports_merged_hubs
                 || self.bottom.menu_override
                 || self.bottom.tutorial_override
@@ -1899,14 +2061,14 @@ impl KiuUiState {
                 || in_battle;
             if bypass {
                 self.large_top_debounce = LARGE_TOP_DEBOUNCE_FRAMES;
-                ScreenLayout::LargeTop
+                raw_desired_layout
             } else if matches!(guest_flow_post, Some(GuestFlowKind::Transition)) {
                 self.large_top_debounce = 0;
                 ScreenLayout::TopOnly
             } else {
                 self.large_top_debounce = self.large_top_debounce.saturating_add(1);
                 if self.large_top_debounce >= LARGE_TOP_DEBOUNCE_FRAMES {
-                    ScreenLayout::LargeTop
+                    raw_desired_layout
                 } else {
                     ScreenLayout::TopOnly
                 }
@@ -2054,6 +2216,12 @@ impl KiuUiState {
             && desired_layout == ScreenLayout::FileSelect
             && gpu_flags.on_file_modal.load(Ordering::Relaxed);
 
+        if desired_layout != ScreenLayout::UnifiedMenu {
+            self.unified_hidden = false;
+        }
+        let unified_state = (desired_layout == ScreenLayout::UnifiedMenu)
+            .then(|| self.effective_unified_sub());
+
         PostFrame {
             layout: desired_layout,
             layout_changed,
@@ -2061,6 +2229,7 @@ impl KiuUiState {
             on_pause: on_pause_post,
             pause_state,
             profile_state,
+            unified_state,
             file_modal: self.file_modal,
             how_to_play: how_to_play_post,
             chapter_title_right,
@@ -2096,6 +2265,17 @@ impl KiuUiState {
         }
         if self.layout == ScreenLayout::NewFileProfile {
             return touch_on_profile(win_w, win_h, top_width, integer, self.profile_sub, x, y);
+        }
+        if self.layout == ScreenLayout::UnifiedMenu {
+            return touch_on_unified(
+                win_w,
+                win_h,
+                top_width,
+                integer,
+                self.effective_unified_sub(),
+                x,
+                y,
+            );
         }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
@@ -2746,8 +2926,8 @@ mod tests {
         let post = ui.post_frame(&flags, &mut mem, pre, false, true);
         assert_eq!(post.layout, ScreenLayout::SoloHub);
 
-        // Now leave SoloHub into a genuine un-merged dual-screen menu (e.g. Vault / Options):
-        // holds TopOnly during the 7-frame debounce window, then reveals LargeTop on frame 8.
+        // Now leave SoloHub into a genuine un-merged secondary menu (e.g. Vault / Options):
+        // holds TopOnly during the 7-frame debounce window, then reveals UnifiedMenu on frame 8.
         flags.on_solo.store(false, Ordering::Relaxed);
         for _ in 0..7 {
             let pre = ui.pre_frame(&flags, &mut mem, 0, false);
@@ -2756,7 +2936,15 @@ mod tests {
         }
         let pre = ui.pre_frame(&flags, &mut mem, 0, false);
         let post = ui.post_frame(&flags, &mut mem, pre, false, true);
-        assert_eq!(post.layout, ScreenLayout::LargeTop);
+        assert_eq!(post.layout, ScreenLayout::UnifiedMenu);
+
+        // Manual F2 on UnifiedMenu switches immediately to classic LargeTop and back again.
+        let pre_u_f2 = ui.pre_frame(&flags, &mut mem, 0, true);
+        let post_u_f2 = ui.post_frame(&flags, &mut mem, pre_u_f2, false, true);
+        assert_eq!(post_u_f2.layout, ScreenLayout::LargeTop);
+        let pre_u_f2_back = ui.pre_frame(&flags, &mut mem, 0, true);
+        let post_u_f2_back = ui.post_frame(&flags, &mut mem, pre_u_f2_back, false, true);
+        assert_eq!(post_u_f2_back.layout, ScreenLayout::UnifiedMenu);
 
         // Re-enter SoloHub and verify manual F2 (`toggle_bottom_pressed`) bypasses debounce immediately.
         flags.on_solo.store(true, Ordering::Relaxed);
@@ -3449,7 +3637,7 @@ mod tests {
             let p = ui.pre_frame(&flags, &mut mem, 0, false);
             last_layout = ui.post_frame(&flags, &mut mem, p, false, true).layout;
         }
-        assert_eq!(last_layout, ScreenLayout::LargeTop);
+        assert_eq!(last_layout, ScreenLayout::UnifiedMenu);
     }
 
     #[test]
@@ -3500,15 +3688,85 @@ mod tests {
             );
         }
 
-        // 3. When a genuine un-merged dual-screen MenuFlow screen mounts (e.g. Vault/Options),
-        //    8 frames of debounce still open `LargeTop` cleanly.
+        // 3. When a genuine un-merged MenuFlow screen mounts (e.g. Vault/Options),
+        //    8 frames of debounce open modern 16:9 `UnifiedMenu` cleanly.
         mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
         let mut last = ScreenLayout::TopOnly;
         for _ in 0..8 {
             let pre = ui.pre_frame(&flags, &mut mem, 0, false);
             last = ui.post_frame(&flags, &mut mem, pre, false, true).layout;
         }
-        assert_eq!(last, ScreenLayout::LargeTop);
+        assert_eq!(last, ScreenLayout::UnifiedMenu);
+    }
+
+    #[test]
+    fn unified_menu_touch_mapping_and_mode_toggles_are_exact() {
+        // 1280x720 = 3.0x scale of 426.66666 x 240.
+        // Split Stage bottom card: x = 245.66666..421.66666, y = 54..186 -> px x = 737..1265, y = 162..558
+        assert_eq!(
+            touch_on_unified(1280, 720, TOP_WIDTH, false, UNIFIED_SUB_SPLIT, 300.0, 360.0),
+            None,
+            "clicking left Top Showcase pane must not trigger bottom-screen touch"
+        );
+        let split_center = touch_on_unified(
+            1280,
+            720,
+            TOP_WIDTH,
+            false,
+            UNIFIED_SUB_SPLIT,
+            (UNIFIED_SPLIT_BOT_X + UNIFIED_SPLIT_BOT_W * 0.5) * 3.0,
+            (UNIFIED_SPLIT_BOT_Y + UNIFIED_SPLIT_BOT_H * 0.5) * 3.0,
+        )
+        .expect("center of Split bottom card must map cleanly");
+        assert!((split_center.0 as i32 - 160).abs() <= 1);
+        assert!((split_center.1 as i32 - 120).abs() <= 1);
+
+        // Active drag clamping past card edges keeps sliders/scrollbars smooth.
+        assert_eq!(
+            touch_on_unified_clamped(1280, 720, TOP_WIDTH, false, UNIFIED_SUB_SPLIT, 1279.0, 700.0),
+            Some((319, 239))
+        );
+        assert_eq!(
+            touch_on_unified_clamped(1280, 720, TOP_WIDTH, false, UNIFIED_SUB_SPLIT, 0.0, 0.0),
+            Some((0, 0))
+        );
+
+        // Focus Overlay bottom card: x = 95.33333..331.33333, y = 22..199
+        assert_eq!(
+            touch_on_unified(1280, 720, TOP_WIDTH, false, UNIFIED_SUB_OVERLAY, 640.0, 650.0),
+            None,
+            "clicking description strip below Overlay card must not trigger bottom touch"
+        );
+        let overlay_center = touch_on_unified(
+            1280,
+            720,
+            TOP_WIDTH,
+            false,
+            UNIFIED_SUB_OVERLAY,
+            640.0,
+            (UNIFIED_OVERLAY_BOT_Y + UNIFIED_OVERLAY_BOT_H * 0.5) * 3.0,
+        )
+        .expect("center of Overlay card must map cleanly");
+        assert!((overlay_center.0 as i32 - 160).abs() <= 1);
+        assert!((overlay_center.1 as i32 - 120).abs() <= 1);
+
+        // Peek Top mode suppresses all touch hits so hidden controls cannot be misclicked.
+        assert_eq!(
+            touch_on_unified(1280, 720, TOP_WIDTH, false, UNIFIED_SUB_PEEK_TOP, 640.0, 360.0),
+            None
+        );
+
+        // Verify H (peek top) and V (Split <-> Overlay) state transitions on KiuUiState.
+        let mut ui = KiuUiState::new();
+        ui.layout = ScreenLayout::UnifiedMenu;
+        assert_eq!(ui.effective_unified_sub(), UNIFIED_SUB_SPLIT);
+        assert!(ui.toggle_unified_mode());
+        assert_eq!(ui.effective_unified_sub(), UNIFIED_SUB_OVERLAY);
+        assert!(ui.toggle_pause_bottom());
+        assert_eq!(ui.effective_unified_sub(), UNIFIED_SUB_PEEK_TOP);
+        // Pressing V while hidden cleanly restores the active view without flipping unexpectedly.
+        assert!(ui.toggle_unified_mode());
+        assert_eq!(ui.effective_unified_sub(), UNIFIED_SUB_OVERLAY);
     }
 
     #[test]

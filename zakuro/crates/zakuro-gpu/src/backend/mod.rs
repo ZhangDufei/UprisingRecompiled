@@ -213,6 +213,12 @@ pub enum ScreenLayout {
     /// the Profile Card on the left and interactive Yes/No pills or framed 4:3
     /// Birthday Entry / Notice card on the right.
     NewFileProfile,
+    /// Modern 16:9 unified single-screen stage for all remaining KIU secondary
+    /// menus (Vault, Treasure Hunt, Idol Toss, Idol Viewer, Offering, Records,
+    /// Music, Arms Altar, Buy Weapons, Practice Menu, Options, Continue?, Results):
+    /// renders on a full-bleed 16:9 canvas with unobstructed Split Stage (`0`),
+    /// centered gilded Focus Overlay (`1`), or full-bleed Peek Top (`2`).
+    UnifiedMenu,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -263,7 +269,8 @@ impl ScreenLayout {
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
             | ScreenLayout::Together
-            | ScreenLayout::NewFileProfile => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::NewFileProfile
+            | ScreenLayout::UnifiedMenu => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -351,6 +358,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::Pause
             | ScreenLayout::Together
             | ScreenLayout::NewFileProfile
+            | ScreenLayout::UnifiedMenu
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -420,7 +428,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::WeaponSelect
         | ScreenLayout::Pause
         | ScreenLayout::Together
-        | ScreenLayout::NewFileProfile => unreachable!(),
+        | ScreenLayout::NewFileProfile
+        | ScreenLayout::UnifiedMenu => unreachable!(),
     };
     (top, bottom)
 }
@@ -871,6 +880,10 @@ pub trait Presenter {
     /// whether `ScreenLayout::FileSelect` is currently displaying a centered sub-prompt modal
     /// (such as `"Delete this file?"`), unclipping `p.y >= 114.0` and dimming the backdrop.
     fn set_file_modal(&mut self, _active: bool) {}
+
+    /// live sub-mode for `ScreenLayout::UnifiedMenu` (`0` = Split Stage, `1` = Focus Overlay,
+    /// `2` = Peek Top unobstructed 16:9 showcase).
+    fn set_unified_state(&mut self, _sub: u8) {}
 
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.

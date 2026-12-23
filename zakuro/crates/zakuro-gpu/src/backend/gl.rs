@@ -214,6 +214,7 @@ pub struct GlPresenter {
     together_teams_slide: f32,
     together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
+    unified_sub: u8,
     file_modal: bool,
     fmv_upscale: u8,
 }
@@ -327,6 +328,7 @@ impl GlPresenter {
             together_teams_slide: 0.0,
             together_teams_anim_last: None,
             profile_sub: 1,
+            unified_sub: 0,
             file_modal: false,
             fmv_upscale: 0,
         })
@@ -612,6 +614,7 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::Pause
                 | ScreenLayout::Together
                 | ScreenLayout::NewFileProfile
+                | ScreenLayout::UnifiedMenu
         ) {
             if both_ready {
                 let kind: i32 = match self.arrangement {
@@ -621,6 +624,7 @@ impl Presenter for GlPresenter {
                     ScreenLayout::Pause => 4,
                     ScreenLayout::NewFileProfile => 5,
                     ScreenLayout::Together => 6,
+                    ScreenLayout::UnifiedMenu => 7,
                     _ => 0,
                 };
                 let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -635,6 +639,8 @@ impl Presenter for GlPresenter {
                     (self.pause_sub as f32, 0.0)
                 } else if self.arrangement == ScreenLayout::NewFileProfile {
                     (self.profile_sub as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::UnifiedMenu {
+                    (self.unified_sub as f32, 0.0)
                 } else if self.arrangement == ScreenLayout::FileSelect {
                     (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                 } else if self.arrangement == ScreenLayout::Together {
@@ -755,6 +761,10 @@ impl Presenter for GlPresenter {
 
     fn set_file_modal(&mut self, active: bool) {
         self.file_modal = active;
+    }
+
+    fn set_unified_state(&mut self, sub: u8) {
+        self.unified_sub = sub;
     }
 
     fn set_fmv_upscale(&mut self, scale: u8) {

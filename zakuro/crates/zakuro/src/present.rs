@@ -286,6 +286,15 @@ impl Backend {
         }
     }
 
+    pub fn set_unified_state(&mut self, sub: u8) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_unified_state(sub),
+            Backend::Vulkan(presenter) => presenter.set_unified_state(sub),
+            Backend::None => {}
+        }
+    }
+
     pub fn set_file_modal(&mut self, active: bool) {
         match self {
             #[cfg(not(target_os = "android"))]

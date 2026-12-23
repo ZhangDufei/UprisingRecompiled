@@ -173,12 +173,42 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
 struct HighResTimerGuard(bool);
 
 #[cfg(windows)]
+fn windows_thread_role(role: &str, _index: usize) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    // Promote GPU/shader/shade workers above normal while keeping background PSO warmup
+    // below normal so shader compilation never steals P-core slices from 60 Hz emulation.
+    let prio = match role {
+        "gpu" | "shader" | "shade" => 1, // THREAD_PRIORITY_ABOVE_NORMAL
+        _ => -1,                         // THREAD_PRIORITY_BELOW_NORMAL
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
+#[cfg(windows)]
 impl HighResTimerGuard {
     fn acquire() -> Self {
         #[link(name = "winmm")]
         extern "system" {
             fn timeBeginPeriod(u_period: u32) -> u32;
         }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut u8;
+            fn SetPriorityClass(h_process: *mut u8, dw_priority_class: u32) -> i32;
+        }
+        // ABOVE_NORMAL_PRIORITY_CLASS keeps emulation/GPU threads on P-cores on Intel
+        // hybrid CPUs and prevents 500 ms background telemetry services from stalling frames.
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
+        let _ = zakuro_gpu::THREAD_ROLE.set(windows_thread_role);
         // TIMERR_NOERROR == 0
         let ok = unsafe { timeBeginPeriod(1) } == 0;
         Self(ok)
@@ -637,6 +667,7 @@ fn init_app(
         touch_overlay: touch_overlay::TouchOverlay::default(),
         audio: None,
         mouse_down: false,
+        touch_drag_captured: false,
         tilting_from: None,
         cursor: (0.0, 0.0),
         cursor_inside: false,
@@ -2034,6 +2065,9 @@ struct App {
     top_shape: settings::TopShape,
     /// the left button is down, and where the pointer is, in window pixels.
     mouse_down: bool,
+    /// True while a left-mouse drag began inside the active `UnifiedMenu` card so
+    /// sliders, scrollbars, and 3D Idol spin pads stay smoothly captured past the rim.
+    touch_drag_captured: bool,
     /// where the pointer was when the right button went down, which tilts
     /// the console while held.
     tilting_from: Option<(f32, f32)>,
@@ -2823,6 +2857,26 @@ const RELATIVE_MOTION_FRESH: Duration = Duration::from_millis(60);
 /// Maximum single-event cursor jump (in physical pixels) accepted as absolute-pointer aim
 /// so window focus/resize warps never flick the reticle.
 const MAX_ABSOLUTE_POINTER_STEP_PX: f32 = 400.0;
+/// Maximum single-packet raw relative `DeviceEvent::MouseMotion` magnitude accepted as
+/// genuine relative mouse movement. Rejects non-finite values and stray 0..65535 absolute
+/// coordinate leaks from remote streaming / virtual mouse drivers without ever clipping
+/// legitimate high-DPI physical mouse flicks.
+const MAX_RELATIVE_MOUSE_STEP: f64 = 1500.0;
+
+/// Validates a raw `DeviceEvent::MouseMotion` delta, returning `Some((dx, dy))` only for
+/// finite, non-zero relative motion within [`MAX_RELATIVE_MOUSE_STEP`].
+fn sanitize_relative_mouse_delta(delta: (f64, f64)) -> Option<(f64, f64)> {
+    if !delta.0.is_finite() || !delta.1.is_finite() {
+        return None;
+    }
+    if delta.0 == 0.0 && delta.1 == 0.0 {
+        return None;
+    }
+    if delta.0.hypot(delta.1) > MAX_RELATIVE_MOUSE_STEP {
+        return None;
+    }
+    Some(delta)
+}
 
 /// Returns `Some((dx, dy))` when a `CursorMoved` transition came from an absolute pointer
 /// (DolphinBar / Wii Remote IR / `xwiimote` / Steam Input Mouse Region / lightgun / tablet)
@@ -3409,6 +3463,9 @@ impl ApplicationHandler for App {
                 if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
                     self.pending_windowed_restore = None;
                 }
+                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim {
+                    self.reapply_cursor_grab();
+                }
             }
             WindowEvent::Resized(size) => {
                 if let Some(window) = &self.window {
@@ -3506,6 +3563,9 @@ impl ApplicationHandler for App {
                 }
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
+                }
+                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim {
+                    self.reapply_cursor_grab();
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -3641,7 +3701,11 @@ impl ApplicationHandler for App {
                 );
                 if handled_by_bind {
                     if !combo_matched && button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
+                        if !self.pointer_taken(consumed) && self.restore_hidden_unified_menu() {
+                            return;
+                        }
                         self.mouse_down = !self.pointer_taken(consumed);
+                        self.touch_drag_captured = self.mouse_down && self.map_cursor_to_bottom_touch().is_some();
                         self.touch();
                     } else if !combo_matched
                         && button == MouseButton::Right
@@ -3699,7 +3763,11 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
                     self.keyboard.fire(true);
                 } else if button == MouseButton::Left {
+                    if !self.pointer_taken(consumed) && self.restore_hidden_unified_menu() {
+                        return;
+                    }
                     self.mouse_down = !self.pointer_taken(consumed);
+                    self.touch_drag_captured = self.mouse_down && self.map_cursor_to_bottom_touch().is_some();
                     self.touch();
                 }
                 // Non-KIU fallbacks and KIU menu navigation when mouse buttons are unbound from Keys:
@@ -3961,25 +4029,26 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
         // raw movement, which keeps coming with the pointer locked in place
         if let DeviceEvent::MouseMotion { delta } = event {
-            if delta.0 != 0.0 || delta.1 != 0.0 {
-                self.last_relative_motion = Some(Instant::now());
-                self.abs_pointer_streak = 0;
-                self.gamepad_hid_cursor = false;
-                if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
-                    self.last_prompt_gamepad = false;
-                }
-                if self.absolute_pointer_aim {
-                    self.absolute_pointer_aim = false;
-                    // Upgrade back to locked cursor grab once a standard relative mouse moves.
-                    if let Some(mode) = self.keyboard.aim_mode() {
-                        self.set_mouse_aim(Some(mode));
-                    }
-                }
-                if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
-                    self.maybe_engage_battle_mouse_aim();
-                }
-                self.sync_cursor_visibility();
+            let Some(delta) = sanitize_relative_mouse_delta(delta) else {
+                return;
+            };
+            self.last_relative_motion = Some(Instant::now());
+            self.abs_pointer_streak = 0;
+            self.gamepad_hid_cursor = false;
+            if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
+                self.last_prompt_gamepad = false;
             }
+            if self.absolute_pointer_aim {
+                self.absolute_pointer_aim = false;
+                // Upgrade back to locked cursor grab once a standard relative mouse moves.
+                if let Some(mode) = self.keyboard.aim_mode() {
+                    self.set_mouse_aim(Some(mode));
+                }
+            }
+            if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
+                self.maybe_engage_battle_mouse_aim();
+            }
+            self.sync_cursor_visibility();
             let (speed, inv_x, inv_y) = self.mouse_aim_params();
             let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
             self.keyboard.aim_by(x, y);
@@ -5724,10 +5793,34 @@ impl App {
                                 if game.kiu.layout == zakuro_gpu::ScreenLayout::Together {
                                     let (sub, flags) = game.kiu.effective_together_state();
                                     backend.set_together_state(sub, flags);
+                                } else if game.kiu.layout == zakuro_gpu::ScreenLayout::UnifiedMenu {
+                                    backend.set_unified_state(game.kiu.effective_unified_sub());
                                 } else {
                                     backend.set_pause_state(game.kiu.effective_pause_sub());
                                 }
                             }
+                            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+                            return;
+                        }
+                    }
+                }
+                KeyCode::KeyV
+                    if no_cmd_mods
+                        && !self.menus.menu_open
+                        && !self.menus.settings_open
+                        && !self.menus.options_open
+                        && !keyboard_open
+                        && !consumed
+                        && !self.live_keys.binds(KeyCode::KeyV)
+                        && !combo_matched
+                        && !self.gui.as_ref().is_some_and(Gui::wants_keyboard) =>
+                {
+                    if let Some(game) = &mut self.game {
+                        if game.is_kiu && game.kiu.toggle_unified_mode() {
+                            if let Some(backend) = &mut self.backend {
+                                backend.set_unified_state(game.kiu.effective_unified_sub());
+                            }
+                            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
                             return;
                         }
                     }
@@ -6276,6 +6369,7 @@ impl App {
         match button {
             MouseButton::Left => {
                 self.keyboard.fire(false);
+                self.touch_drag_captured = false;
                 if self.mouse_down {
                     self.mouse_down = false;
                     self.touch();
@@ -6298,6 +6392,26 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// If the user hid `ScreenLayout::UnifiedMenu`'s interactive deck via `H` (Peek Top),
+    /// a left click anywhere on the game viewport cleanly restores the deck and consumes
+    /// that click so hidden buttons cannot be accidentally activated.
+    fn restore_hidden_unified_menu(&mut self) -> bool {
+        let Some(game) = &mut self.game else { return false };
+        if game.is_kiu
+            && game.kiu.layout == zakuro_gpu::ScreenLayout::UnifiedMenu
+            && game.kiu.unified_hidden
+        {
+            game.kiu.unified_hidden = false;
+            let sub = game.kiu.effective_unified_sub();
+            if let Some(backend) = &mut self.backend {
+                backend.set_unified_state(sub);
+            }
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+            return true;
+        }
+        false
     }
 
     /// whether the pointer is busy with something other than the game.
@@ -6467,9 +6581,44 @@ impl App {
     }
 
     /// touches the bottom screen while the button is down over it.
+    /// When a drag started inside `UnifiedMenu`'s interactive deck, clamps to the
+    /// deck edges so scrollbars, sliders, and 3D Idol spin pads never drop mid-drag.
     fn touch(&mut self) {
-        let hit = self.mouse_down.then(|| self.map_cursor_to_bottom_touch()).flatten();
+        let hit = if !self.mouse_down {
+            None
+        } else if let Some(direct) = self.map_cursor_to_bottom_touch() {
+            Some(direct)
+        } else if self.touch_drag_captured {
+            self.map_cursor_to_unified_touch_clamped()
+        } else {
+            None
+        };
         self.keyboard.touch(hit);
+    }
+
+    fn map_cursor_to_unified_touch_clamped(&self) -> Option<(u16, u16)> {
+        let game = self.game.as_ref()?;
+        if !game.is_kiu || self.layout != Screens::Auto || game.kiu.layout != zakuro_gpu::ScreenLayout::UnifiedMenu {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        let (win_w, win_h, cursor_x, cursor_y) = zakuro_gpu::stereo_unmap_pointer(
+            size.width,
+            size.height,
+            self.settings.stereo(),
+            self.cursor.0,
+            self.cursor.1,
+        );
+        kiu_common::touch_on_unified_clamped(
+            win_w,
+            win_h,
+            self.effective_top_width(),
+            self.settings.integer_scale,
+            game.kiu.effective_unified_sub(),
+            cursor_x,
+            cursor_y,
+        )
     }
 
     /// tilts the console while the right button is held, toward where the
@@ -9540,7 +9689,10 @@ impl App {
                         if tap && gyro_touch.is_some() {
                             input.touch = gyro_touch;
                         }
-                        let eligible = self.focused && !self.paused && !game.kiu.pause_hidden;
+                        let eligible = self.focused
+                            && !self.paused
+                            && !game.kiu.pause_hidden
+                            && !game.kiu.unified_hidden;
                         let frontend_safe =
                             kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
                         game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
@@ -9563,7 +9715,8 @@ impl App {
                     let eligible = self.cursor_inside
                         && self.focused
                         && !self.paused
-                        && !game.kiu.pause_hidden;
+                        && !game.kiu.pause_hidden
+                        && !game.kiu.unified_hidden;
                     let frontend_safe =
                         kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
                     let clicking = self.mouse_down || input.touch.is_some();
@@ -9771,6 +9924,9 @@ impl App {
                     if let Some(sub) = post.profile_state {
                         backend.set_profile_state(sub);
                     }
+                    if let Some(sub) = post.unified_state {
+                        backend.set_unified_state(sub);
+                    }
                     backend.set_file_modal(post.file_modal);
                     if let Some(title_r) = post.chapter_title_right {
                         backend.set_chapter_state(title_r);
@@ -9798,6 +9954,7 @@ impl App {
                 if post.layout_changed {
                     // Entering a new menu screen must never immediately fire a held gyro-pointer
                     // tap or inject a stationary hover event until the user moves again.
+                    self.touch_drag_captured = false;
                     self.gyro_pointer_tap_blocked = true;
                     self.menu_hover.on_non_mouse_nav();
                     kiu_common::aot_overrides::reset_menu_hover_override_state();
@@ -10644,6 +10801,23 @@ impl App {
             && !self.menus.settings_open
             && !self.menus.options_open
             && !self.live_keys.binds(KeyCode::KeyH);
+        let unified_controls_state = self
+            .game
+            .as_ref()
+            .filter(|g| g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::UnifiedMenu)
+            .filter(|_| {
+                !self.menus.menu_open
+                    && !self.menus.settings_open
+                    && !self.menus.options_open
+                    && !self.menus.hud_editor_open
+                    && !self.menus.changelog_open
+                    && !self.menus.cheats_open
+                    && !self.menus.multiplayer_open
+                    && keyboard.is_none()
+            })
+            .map(|g| g.kiu.effective_unified_sub());
+        let mut unified_mode_clicked = false;
+        let mut unified_peek_clicked = false;
         let show_how_to_play_skip_hint = !has_secondary
             && self.game.as_ref().is_some_and(|g| {
                 g.is_kiu
@@ -10997,6 +11171,78 @@ impl App {
                             });
                     });
             }
+            if let Some(u_sub) = unified_controls_state {
+                egui::Area::new(egui::Id::new("unified_menu_controls_pill"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -10.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 192))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(228, 198, 114, 178),
+                            ))
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if u_sub < kiu_common::UNIFIED_SUB_PEEK_TOP {
+                                        let mode_label = if u_sub == kiu_common::UNIFIED_SUB_OVERLAY {
+                                            "V · Split View"
+                                        } else {
+                                            "V · Focus Overlay"
+                                        };
+                                        let mode_resp = ui
+                                            .label(
+                                                egui::RichText::new(mode_label)
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(243, 235, 221)),
+                                            )
+                                            .interact(egui::Sense::click());
+                                        if mode_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if mode_resp.clicked() {
+                                            unified_mode_clicked = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new("|")
+                                                .small()
+                                                .color(egui::Color32::from_rgba_unmultiplied(228, 198, 114, 140)),
+                                        );
+                                        let peek_resp = ui
+                                            .label(
+                                                egui::RichText::new("H · Fullscreen Top")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(243, 235, 221)),
+                                            )
+                                            .interact(egui::Sense::click());
+                                        if peek_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if peek_resp.clicked() {
+                                            unified_peek_clicked = true;
+                                        }
+                                    } else {
+                                        let show_resp = ui
+                                            .label(
+                                                egui::RichText::new("H / Click · Show Controls")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(243, 235, 221)),
+                                            )
+                                            .interact(egui::Sense::click());
+                                        if show_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if show_resp.clicked() {
+                                            unified_peek_clicked = true;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            }
             if show_practice_pause_bar {
                 let top_offset = if room.is_some() { 42.0 } else { 12.0 };
                 egui::Area::new(egui::Id::new("kiu_practice_pause_bar"))
@@ -11269,6 +11515,28 @@ impl App {
         }
         if file_select_delete_clicked {
             kiu_common::aot_overrides::request_file_select_delete();
+        }
+        if unified_mode_clicked {
+            if let Some(game) = &mut self.game {
+                if game.is_kiu && game.kiu.toggle_unified_mode() {
+                    let sub = game.kiu.effective_unified_sub();
+                    if let Some(backend) = &mut self.backend {
+                        backend.set_unified_state(sub);
+                    }
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+                }
+            }
+        }
+        if unified_peek_clicked {
+            if let Some(game) = &mut self.game {
+                if game.is_kiu && game.kiu.toggle_pause_bottom() {
+                    let sub = game.kiu.effective_unified_sub();
+                    if let Some(backend) = &mut self.backend {
+                        backend.set_unified_state(sub);
+                    }
+                    self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+                }
+            }
         }
         if open_android_menu {
             self.menus.menu_open = true;
@@ -11954,6 +12222,18 @@ mod tests {
             Some(1080),
         );
         assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
+    }
+
+    #[test]
+    fn sanitize_relative_mouse_delta_rejects_absolute_coord_spikes_and_non_finite() {
+        assert_eq!(sanitize_relative_mouse_delta((0.0, 0.0)), None);
+        assert_eq!(sanitize_relative_mouse_delta((12.0, -7.5)), Some((12.0, -7.5)));
+        assert_eq!(sanitize_relative_mouse_delta((800.0, -400.0)), Some((800.0, -400.0)));
+        // Sunshine / Moonlight / RDP 0..65535 absolute coordinates leaked as relative deltas:
+        assert_eq!(sanitize_relative_mouse_delta((32768.0, 32768.0)), None);
+        assert_eq!(sanitize_relative_mouse_delta((2000.0, 0.0)), None);
+        assert_eq!(sanitize_relative_mouse_delta((f64::NAN, 1.0)), None);
+        assert_eq!(sanitize_relative_mouse_delta((1.0, f64::INFINITY)), None);
     }
 
     #[test]

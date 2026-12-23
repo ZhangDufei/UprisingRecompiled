@@ -69,3 +69,8 @@ lto = "thin"
 codegen-units = 4
 panic = "unwind"
 debug = 1
+
+[patch.crates-io]
+# Fixes Windows WM_INPUT MOUSE_MOVE_ABSOLUTE (0..65535) being misreported as relative MouseMotion
+# under Sunshine / Moonlight / RDP / Parsec / absolute pointer devices.
+winit = { path = "vendor/winit" }

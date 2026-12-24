@@ -36,11 +36,11 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// PCI vendor ID for NVIDIA GPUs, where the async present thread is enabled by
-/// default on Linux (validated across 200+ forced swapchain rebuilds).
+/// default on Linux and Windows.
 const NVIDIA_VENDOR_ID: u32 = 0x10DE;
 
-/// PCI vendor ID for AMD GPUs, where the async present thread remains opt-in
-/// until validated on AMD WSI/Vulkan drivers.
+/// PCI vendor ID for AMD GPUs (used in unit tests).
+#[cfg(test)]
 const AMD_VENDOR_ID: u32 = 0x1002;
 
 /// outcome of draining pending work from the present thread.
@@ -108,8 +108,8 @@ impl AsyncPresenter {
     /// whether the thread is used for this GPU/platform:
     /// - `ZAKURO_ASYNC_PRESENT=0|false|off` forces it off
     /// - `ZAKURO_ASYNC_PRESENT=1|true|on` forces it on
-    /// - otherwise default-on on Linux + NVIDIA, Windows (non-AMD), macOS, and Android,
-    ///   and opt-in on AMD/non-NVIDIA Linux and Windows + AMD.
+    /// - otherwise default-on on Linux + NVIDIA, Windows + NVIDIA, macOS, and Android,
+    ///   and opt-in on AMD/Intel Linux and non-NVIDIA Windows (AMD, Intel Arc/iGPU).
     pub(super) fn wanted(vendor_id: u32) -> bool {
         let env = std::env::var("ZAKURO_ASYNC_PRESENT").ok();
         Self::wanted_for(
@@ -137,8 +137,7 @@ impl AsyncPresenter {
                 _ => {}
             }
         }
-        (is_linux && vendor_id == NVIDIA_VENDOR_ID)
-            || (is_windows && vendor_id != AMD_VENDOR_ID)
+        ((is_linux || is_windows) && vendor_id == NVIDIA_VENDOR_ID)
             || is_macos
             || is_android
     }
@@ -389,7 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wanted_defaults_on_for_linux_nvidia_and_windows_non_amd() {
+    fn wanted_defaults_on_for_nvidia_macos_and_android() {
         // Linux + NVIDIA: default on unless explicitly disabled
         assert!(AsyncPresenter::wanted_for(None, true, false, false, false, NVIDIA_VENDOR_ID));
         assert!(!AsyncPresenter::wanted_for(Some("0"), true, false, false, false, NVIDIA_VENDOR_ID));
@@ -399,13 +398,13 @@ mod tests {
         assert!(!AsyncPresenter::wanted_for(None, true, false, false, false, AMD_VENDOR_ID));
         assert!(!AsyncPresenter::wanted_for(None, true, false, false, false, 0x8086));
 
-        // Windows + non-AMD (NVIDIA, Intel): default on unless explicitly disabled
+        // Windows + NVIDIA: default on unless explicitly disabled
         assert!(AsyncPresenter::wanted_for(None, false, true, false, false, NVIDIA_VENDOR_ID));
-        assert!(AsyncPresenter::wanted_for(None, false, true, false, false, 0x8086));
         assert!(!AsyncPresenter::wanted_for(Some("0"), false, true, false, false, NVIDIA_VENDOR_ID));
 
-        // Windows + AMD: opt-in by default
+        // Windows + AMD / Intel (both Arc dGPU and Arc/Xe iGPU): opt-in by default
         assert!(!AsyncPresenter::wanted_for(None, false, true, false, false, AMD_VENDOR_ID));
+        assert!(!AsyncPresenter::wanted_for(None, false, true, false, false, 0x8086));
 
         // macOS (MoltenVK): default on unless explicitly disabled
         assert!(AsyncPresenter::wanted_for(None, false, false, true, false, 0x106B)); // Apple

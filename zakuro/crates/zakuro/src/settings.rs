@@ -274,12 +274,14 @@ impl Screens {
     }
 
     /// the one after it, going round.
+    #[allow(dead_code)]
     pub fn next(self) -> Screens {
         let at = Screens::ALL.iter().position(|&layout| layout == self).unwrap_or(0);
         Screens::ALL[(at + 1) % Screens::ALL.len()]
     }
 
     /// with one screen showing, the other one alone, else the same.
+    #[allow(dead_code)]
     pub fn other_screen(self) -> Screens {
         match self {
             Screens::TopOnly => Screens::BottomOnly,
@@ -3926,7 +3928,7 @@ impl Default for Settings {
             texture_packs: true,
             dump_textures: false,
             native_60fps: false,
-            frame_interpolation: false,
+            frame_interpolation: !cfg!(target_os = "android"),
             recompiled: true,
             scale: 3,
             window_mode: WindowMode::Windowed,
@@ -4020,7 +4022,7 @@ impl Default for Settings {
             lobby_kiu_only: true,
             citra_room_address: String::new(),
             online_mode: zakuro_core::OnlineMode::Offline,
-            check_updates_on_startup: true,
+            check_updates_on_startup: false,
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
             touch_fire_while_aiming: true,

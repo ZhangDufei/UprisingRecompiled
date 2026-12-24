@@ -405,19 +405,63 @@ fn open_host_archive(system: &System, archive_id: u32, path: &[u8]) -> Result<Ho
 /// and titles open without ever creating it.
 const PLAY_COINS: u32 = 0xF000_000B;
 
+/// 3DS Play Coin hard cap (`gamecoin.dat` stores a `u16` up to 300).
+pub const MAX_PLAY_COINS: u16 = 300;
+
+fn default_gamecoin_bytes() -> [u8; 20] {
+    let mut coins = [0u8; 20];
+    coins[0..4].copy_from_slice(&0x4F00u32.to_le_bytes());
+    coins[4..6].copy_from_slice(&42u16.to_le_bytes());
+    coins[16..18].copy_from_slice(&2014u16.to_le_bytes());
+    coins[18] = 12;
+    coins[19] = 29;
+    coins
+}
+
 /// makes the play coins' extra data the way a console that never walked
 /// anywhere has it, a magic, 42 coins, no steps and the date they were
 /// last counted.
 fn make_play_coins(archive: &HostArchive) -> Result<(), ResultCode> {
     archive.format(FormatInfo::default())?;
-    let mut coins = Vec::with_capacity(20);
-    coins.extend_from_slice(&0x4F00u32.to_le_bytes());
-    coins.extend_from_slice(&42u16.to_le_bytes());
-    coins.extend_from_slice(&[0; 10]);
-    coins.extend_from_slice(&2014u16.to_le_bytes());
-    coins.extend_from_slice(&[12, 29]);
     let file = archive.resolve("gamecoin.dat")?;
-    std::fs::write(file, coins).map_err(|_| errors::FS_NOT_FORMATTED)
+    std::fs::write(file, default_gamecoin_bytes()).map_err(|_| errors::FS_NOT_FORMATTED)
+}
+
+/// Computes the Play Coin reward for clearing a chapter at `intensity`:
+/// `+ceil(intensity)` in `0..=10`, snapping to the nearest tenth first so
+/// `f32` representation drift (e.g. `2.0000002` or `8.999999`) rounds cleanly.
+pub fn play_coins_for_intensity(intensity: f32) -> u16 {
+    if !intensity.is_finite() || intensity <= 0.0 {
+        return 0;
+    }
+    let tenths = (intensity.clamp(0.0, 10.0) * 10.0).round() as u16;
+    (tenths + 9) / 10
+}
+
+/// Adds `delta` Play Coins (capped at [`MAX_PLAY_COINS`] = 300) to shared extdata
+/// `0xF000000B/gamecoin.dat` under `user_dir`, creating the archive or `gamecoin.dat`
+/// first without disturbing sibling files such as `CFL_DB.dat`. Returns
+/// `Some((old_coins, new_coins))` on success.
+pub fn award_play_coins(user_dir: &std::path::Path, delta: u16) -> Option<(u16, u16)> {
+    if delta == 0 {
+        return None;
+    }
+    let archive = HostArchive::ext_data(user_dir, PLAY_COINS as u64, true);
+    if !archive.exists() {
+        make_play_coins(&archive).ok()?;
+    }
+    let file = archive.resolve("gamecoin.dat").ok()?;
+    let mut data = match std::fs::read(&file) {
+        Ok(bytes) if bytes.len() >= 20 => bytes,
+        _ => default_gamecoin_bytes().to_vec(),
+    };
+    let old_coins = u16::from_le_bytes([data[4], data[5]]);
+    let new_coins = old_coins.saturating_add(delta).min(MAX_PLAY_COINS);
+    if new_coins != old_coins || !file.exists() {
+        data[4..6].copy_from_slice(&new_coins.to_le_bytes());
+        std::fs::write(&file, &data).ok()?;
+    }
+    Some((old_coins, new_coins))
 }
 
 /// Ensures Shared Extdata `0xF000000B` has a valid `CFL_DB.dat` (and backup
@@ -1581,6 +1625,55 @@ mod save_event_tests {
         // Closing after commit does not emit a duplicate CommittedSlot.
         send_close(&mut system, &buffer, id);
         assert!(system.services.fs.take_save_fs_events().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_coins_for_intensity_rounds_up_tenths_cleanly() {
+        assert_eq!(play_coins_for_intensity(f32::NAN), 0);
+        assert_eq!(play_coins_for_intensity(-1.0), 0);
+        assert_eq!(play_coins_for_intensity(0.0), 0);
+        assert_eq!(play_coins_for_intensity(0.1), 1);
+        assert_eq!(play_coins_for_intensity(1.0), 1);
+        assert_eq!(play_coins_for_intensity(2.0), 2);
+        assert_eq!(play_coins_for_intensity(2.0000005), 2);
+        assert_eq!(play_coins_for_intensity(2.1), 3);
+        assert_eq!(play_coins_for_intensity(5.5), 6);
+        assert_eq!(play_coins_for_intensity(7.6), 8);
+        assert_eq!(play_coins_for_intensity(8.999999), 9);
+        assert_eq!(play_coins_for_intensity(9.0), 9);
+        assert_eq!(play_coins_for_intensity(9.5), 10);
+        assert_eq!(play_coins_for_intensity(12.0), 10);
+    }
+
+    #[test]
+    fn award_play_coins_initializes_caps_at_300_and_preserves_mii_db() {
+        let dir = temp_save_dir("play_coins_award");
+
+        // Fresh user_dir initializes 42 coins then awards +6 -> 48.
+        assert_eq!(award_play_coins(&dir, 0), None);
+        assert_eq!(award_play_coins(&dir, 6), Some((42, 48)));
+
+        // Write a sibling CFL_DB.dat and verify missing/short gamecoin.dat does not wipe it.
+        let archive = HostArchive::ext_data(&dir, PLAY_COINS as u64, true);
+        let mii_db = archive.resolve("CFL_DB.dat").unwrap();
+        std::fs::write(&mii_db, b"MII_DB_KEEP").unwrap();
+
+        assert_eq!(award_play_coins(&dir, 9), Some((48, 57)));
+        assert_eq!(award_play_coins(&dir, 500), Some((57, MAX_PLAY_COINS)));
+        assert_eq!(award_play_coins(&dir, 5), Some((MAX_PLAY_COINS, MAX_PLAY_COINS)));
+        assert_eq!(std::fs::read(&mii_db).unwrap(), b"MII_DB_KEEP");
+
+        let gamecoin = std::fs::read(archive.resolve("gamecoin.dat").unwrap()).unwrap();
+        assert_eq!(gamecoin.len(), 20);
+        assert_eq!(u32::from_le_bytes(gamecoin[0..4].try_into().unwrap()), 0x4F00);
+        assert_eq!(u16::from_le_bytes(gamecoin[4..6].try_into().unwrap()), MAX_PLAY_COINS);
+
+        // Short/corrupt gamecoin.dat resets only gamecoin.dat without deleting CFL_DB.dat.
+        std::fs::write(archive.resolve("gamecoin.dat").unwrap(), b"bad").unwrap();
+        assert_eq!(award_play_coins(&dir, 3), Some((42, 45)));
+        assert_eq!(std::fs::read(&mii_db).unwrap(), b"MII_DB_KEEP");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

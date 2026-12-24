@@ -976,6 +976,147 @@ mod imp {
     ) {
         on_secondary_touch(down == JNI_TRUE, norm_x, norm_y);
     }
+
+    // -----------------------------------------------------------------------
+    // Android Dynamic Performance Framework (ADPF) — `APerformanceHintManager`
+    // Dynamically resolved from `libandroid.so` (API 33+) so Android 11/12
+    // stays compatible while Android 13+ (Pixel / Tensor / Snapdragon / Dimensity)
+    // gets real frame work-duration hints for the emulation + GPU threads.
+    // -----------------------------------------------------------------------
+
+    #[repr(C)]
+    struct APerformanceHintManager {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    struct APerformanceHintSession {
+        _private: [u8; 0],
+    }
+
+    extern "C" {
+        fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        fn gettid() -> i32;
+    }
+
+    struct AdpfApi {
+        get_manager: unsafe extern "C" fn() -> *mut APerformanceHintManager,
+        create_session: unsafe extern "C" fn(
+            *mut APerformanceHintManager,
+            *const i32,
+            usize,
+            i64,
+        ) -> *mut APerformanceHintSession,
+        update_target: unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> std::ffi::c_int,
+        report_actual: unsafe extern "C" fn(*mut APerformanceHintSession, i64) -> std::ffi::c_int,
+        close_session: unsafe extern "C" fn(*mut APerformanceHintSession),
+    }
+
+    struct AdpfState {
+        session: *mut APerformanceHintSession,
+        tids: Vec<i32>,
+        target_ns: i64,
+    }
+
+    // SAFETY: `APerformanceHintSession` is strictly guarded by `ADPF_STATE`'s `Mutex`.
+    unsafe impl Send for AdpfState {}
+
+    static ADPF_API: std::sync::OnceLock<Option<AdpfApi>> = std::sync::OnceLock::new();
+    static ADPF_STATE: std::sync::Mutex<AdpfState> = std::sync::Mutex::new(AdpfState {
+        session: std::ptr::null_mut(),
+        tids: Vec::new(),
+        target_ns: 0,
+    });
+
+    fn load_adpf_api() -> Option<&'static AdpfApi> {
+        ADPF_API
+            .get_or_init(|| unsafe {
+                // Bionic <dlfcn.h>: RTLD_NOW = 2, RTLD_LOCAL = 0.
+                const RTLD_NOW: std::ffi::c_int = 2;
+                let handle = dlopen(b"libandroid.so\0".as_ptr().cast::<std::ffi::c_char>(), RTLD_NOW);
+                if handle.is_null() {
+                    return None;
+                }
+                let sym = |name: &'static [u8]| -> Option<*mut std::ffi::c_void> {
+                    let p = dlsym(handle, name.as_ptr().cast::<std::ffi::c_char>());
+                    (!p.is_null()).then_some(p)
+                };
+                let get_manager = sym(b"APerformanceHint_getManager\0")?;
+                let create_session = sym(b"APerformanceHint_createSession\0")?;
+                let update_target = sym(b"APerformanceHint_updateTargetWorkDuration\0")?;
+                let report_actual = sym(b"APerformanceHint_reportActualWorkDuration\0")?;
+                let close_session = sym(b"APerformanceHint_closeSession\0")?;
+                Some(AdpfApi {
+                    get_manager: std::mem::transmute(get_manager),
+                    create_session: std::mem::transmute(create_session),
+                    update_target: std::mem::transmute(update_target),
+                    report_actual: std::mem::transmute(report_actual),
+                    close_session: std::mem::transmute(close_session),
+                })
+            })
+            .as_ref()
+    }
+
+    /// Reports the emulation frame's actual and target work durations to Android ADPF,
+    /// creating or refreshing the hint session with `[emu_tid, gpu_tid]` as needed.
+    pub fn adpf_report_frame(gpu_tid: Option<i32>, actual_ns: i64, target_ns: i64) {
+        let Some(api) = load_adpf_api() else { return };
+        let target_ns = target_ns.clamp(1_000_000, 100_000_000);
+        let actual_ns = actual_ns.clamp(1, 500_000_000);
+        // SAFETY: `gettid` takes no arguments and returns the caller's Linux TID.
+        let emu_tid = unsafe { gettid() };
+        let mut desired = Vec::with_capacity(2);
+        if emu_tid > 0 {
+            desired.push(emu_tid);
+        }
+        if let Some(gtid) = gpu_tid.filter(|&t| t > 0 && t != emu_tid) {
+            desired.push(gtid);
+        }
+        if desired.is_empty() {
+            return;
+        }
+        let Ok(mut state) = ADPF_STATE.lock() else { return };
+        if state.session.is_null() || state.tids != desired {
+            if !state.session.is_null() {
+                unsafe { (api.close_session)(state.session) };
+                state.session = std::ptr::null_mut();
+            }
+            let mgr = unsafe { (api.get_manager)() };
+            if mgr.is_null() {
+                return;
+            }
+            let session = unsafe {
+                (api.create_session)(mgr, desired.as_ptr(), desired.len(), target_ns)
+            };
+            if session.is_null() {
+                return;
+            }
+            log::info!(
+                "android ADPF: started performance hint session for tids={:?}, target={:.2}ms",
+                desired,
+                target_ns as f64 / 1_000_000.0
+            );
+            state.session = session;
+            state.tids = desired;
+            state.target_ns = target_ns;
+        } else if state.target_ns != target_ns {
+            let _ = unsafe { (api.update_target)(state.session, target_ns) };
+            state.target_ns = target_ns;
+        }
+        let _ = unsafe { (api.report_actual)(state.session, actual_ns) };
+    }
+
+    /// Closes the active ADPF performance hint session (e.g., on background suspend).
+    pub fn adpf_close() {
+        let Some(api) = load_adpf_api() else { return };
+        let Ok(mut state) = ADPF_STATE.lock() else { return };
+        if !state.session.is_null() {
+            unsafe { (api.close_session)(state.session) };
+            state.session = std::ptr::null_mut();
+            state.tids.clear();
+            state.target_ns = 0;
+        }
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1033,13 +1174,18 @@ mod imp {
     pub fn app_installed_unix_secs() -> Option<u64> {
         None
     }
+
+    pub fn adpf_report_frame(_gpu_tid: Option<i32>, _actual_ns: i64, _target_ns: i64) {}
+
+    pub fn adpf_close() {}
 }
 
 pub use imp::{
-    app_installed_unix_secs, copy_to_clipboard, export_file_to_user, finish_and_exit, http_get_text,
-    open_custom_driver_picker, open_saf_document, open_url, push_secondary_screen_frame,
-    set_gyro_enabled, set_orientation_mode, set_secondary_display_mode, set_soft_keyboard_visible,
-    set_task_icon, share_log_file, system_property, vibrate_ms,
+    adpf_close, adpf_report_frame, app_installed_unix_secs, copy_to_clipboard, export_file_to_user,
+    finish_and_exit, http_get_text, open_custom_driver_picker, open_saf_document, open_url,
+    push_secondary_screen_frame, set_gyro_enabled, set_orientation_mode,
+    set_secondary_display_mode, set_soft_keyboard_visible, set_task_icon, share_log_file,
+    system_property, vibrate_ms,
 };
 
 #[cfg(test)]

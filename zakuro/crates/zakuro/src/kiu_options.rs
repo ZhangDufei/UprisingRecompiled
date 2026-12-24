@@ -995,8 +995,10 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
                 "Screen layout",
                 if cfg!(target_os = "android") {
                     "How the dual 3DS screens are arranged. Pick 'Top over bottom (Stacked)' for stacked dual-screen/portrait play, or 'Automatic 16:9 single-screen (KIU)' for widescreen."
-                } else {
+                } else if cfg!(any(debug_assertions, feature = "dev-tools")) {
                     "How the dual screens are arranged. Press F9 while playing to cycle, F10 to swap."
+                } else {
+                    "How the dual 3DS screens are arranged."
                 },
                 |ui| {
                     egui::ComboBox::from_id_salt("kiu_screens")
@@ -1109,9 +1111,13 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
 
     ui.add_space(6.0);
     ui.label(
-        RichText::new("F9 cycles layouts in-game, F10 swaps single-screen view. Backend changes apply on next launch.")
-            .small()
-            .color(MUTED_INK),
+        RichText::new(if cfg!(any(debug_assertions, feature = "dev-tools")) {
+            "F9 cycles layouts in-game, F10 swaps single-screen view. Backend changes apply on next launch."
+        } else {
+            "Backend changes apply on next launch."
+        })
+        .small()
+        .color(MUTED_INK),
     );
 }
 
@@ -6375,13 +6381,20 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions
                         .small()
                         .color(MUTED_INK),
                 );
+                let layout_hint = if cfg!(any(debug_assertions, feature = "dev-tools")) {
+                    "F9 = Cycle Layout · "
+                } else {
+                    ""
+                };
                 let move_tip = if settings.sprint_mode.is_dedicated() {
                     format!(
-                        "{} = Sprint / Dodge (On Foot) · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu",
+                        "{} = Sprint / Dodge (On Foot) · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · {layout_hint}F11 = Fullscreen · Esc = Menu",
                         bind_name(settings.keys.sprint)
                     )
                 } else {
-                    "Shift = Walk · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · F9 = Cycle Layout · F11 = Fullscreen · Esc = Menu".to_owned()
+                    format!(
+                        "Shift = Walk · H = Hide Pause Bottom · 1 / 2 / 3 = Aim Mode · Tab = Fast Forward · {layout_hint}F11 = Fullscreen · Esc = Menu"
+                    )
                 };
                 ui.label(RichText::new(move_tip).small().color(MUTED_INK));
             }

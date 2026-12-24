@@ -60,6 +60,7 @@ impl VulkanCompatInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuProfile {
     pub tier: GpuTier,
+    pub vendor_id: u32,
     pub device_local_mb: u64,
     pub max_anisotropy: u32,
     pub name: String,

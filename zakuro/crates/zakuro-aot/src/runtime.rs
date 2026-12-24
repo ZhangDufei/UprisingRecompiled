@@ -26,7 +26,7 @@ pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTA2";
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOTX2";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub const CACHE_MAGIC: &[u8; 8] = b"UNXAOT00";
-pub const FORMAT_VERSION: u32 = 11;
+pub const FORMAT_VERSION: u32 = 12;
 pub const MAX_OVERRIDES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]

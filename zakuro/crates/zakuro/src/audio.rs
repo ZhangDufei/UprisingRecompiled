@@ -289,6 +289,14 @@ impl Audio {
         })
     }
 
+    /// Host output stream sample rate in Hz.
+    pub fn output_rate(&self) -> u32 {
+        self.queue
+            .lock()
+            .map(|q| q.output_rate.round() as u32)
+            .unwrap_or(48_000)
+    }
+
     /// Rebuilds the output stream on the current default audio device if a
     /// previous stream disconnected (or was torn down during suspend).
     pub fn reopen_if_needed(&self) {

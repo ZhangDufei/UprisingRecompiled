@@ -116,6 +116,7 @@ impl Backend {
             #[cfg(not(target_os = "android"))]
             Backend::OpenGl { .. } => zakuro_gpu::GpuProfile {
                 tier: zakuro_gpu::GpuTier::Software,
+                vendor_id: 0,
                 device_local_mb: 0,
                 max_anisotropy: 1,
                 name: self.name().to_owned(),
@@ -123,6 +124,7 @@ impl Backend {
             },
             Backend::None => zakuro_gpu::GpuProfile {
                 tier: zakuro_gpu::GpuTier::Software,
+                vendor_id: 0,
                 device_local_mb: 0,
                 max_anisotropy: 1,
                 name: self.name().to_owned(),

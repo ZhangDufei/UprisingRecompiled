@@ -2071,6 +2071,7 @@ impl Menus {
                     .on_hover_text("The console's 3D slider, how deep games draw the 3D (100% is the original 3DS maximum; values above 100% boost stereo separation further).");
                 ui.add_enabled(stereo, egui::Checkbox::new(&mut settings.swap_eyes, "Swap eyes"))
                     .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 ui.label(
                     RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
                 );

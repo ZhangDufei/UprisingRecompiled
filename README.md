@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://recomplauncher.com/game/uprisingrecompiled"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="28"></picture></a>
   &nbsp;
-  <a href="https://quiverlauncher.com/apps/kid-icarus-uprising-kid-icarus-uprising-recompiled"><img alt="Get it on Quiver" src="https://img.shields.io/badge/Get_it_on-Quiver-38BDF8?style=for-the-badge&labelColor=04121B" height="28"></a>
+  <a href="https://quiverlauncher.com/apps/kid-icarus-uprising-kid-icarus-uprising-recompiled"><img alt="Available on Quiver Launcher" src="https://quiverlauncher.com/badges/available-on-quiver.png" height="28"></a>
   &nbsp;
   <a href="https://playported.com/ports/2603-kid-icarus-uprising/"><img alt="Listed on PlayPorted" src="https://playported.com/badge.svg" height="28"></a>
   &nbsp;
@@ -16,7 +16,7 @@
 
 **Kid Icarus: Uprising Recompiled** (`Angle-Brackets/UprisingRecompiled`) is an open-source, native static recompilation PC, macOS, Linux / Steam Deck, Nintendo Switch, and Android port of *Kid Icarus: Uprising* (Nintendo 3DS).
 
-No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA** or **European** ROM on first launch and it compiles to native machine code in seconds.
+No emulator setup, no external C compiler, and no copyrighted game files shipped—just drop in your own legally dumped, decrypted **USA**, **European**, or **Japanese** ROM on first launch and it compiles to native machine code in seconds.
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **Online & Local Multiplayer (Together Mode):** Play **Light vs. Dark** and **Free-for-All** with up to **6 players** across Windows, macOS, Linux / Steam Deck, and Android (**USA ↔ EUR cross-region**, zero port forwarding) via **IP-protected Public Rooms**, **Invite Codes**, **LAN**, or legacy **Citra / Azahar** servers — complete with a rebuilt 16:9 Together UI & HUD
@@ -59,7 +59,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 > **Game File Required (All Platforms):** You need a legally dumped, **decrypted USA, European, or Japanese** copy of *Kid Icarus: Uprising* (`.3ds`, `.cci`, `.zcci`, or `.cia` — USA Title ID `0004000000030100`, EU Title ID `0004000000030200`, JP Title ID `0004000000030000`).
 > - Encrypted dumps won't work—decrypt them on your 3DS first using GodMode9.
-> - **Japanese Voices (Undub) Supported:** While standalone Japanese ROMs aren't supported as the base game yet, you can import a decrypted **Undub ROM**, retail **Japanese KIU ROM** (`0004000000030000`), or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers.
+> - **Japanese ROM & Undub Voices Supported:** Standalone decrypted **Japanese** ROMs (*Shin Hikari Shinwa: Palutena no Kagami*, `0004000000030000`) work directly as the base game across PC, Android, and Switch. You can also import a decrypted **Undub ROM**, retail **Japanese KIU ROM**, or **LayerFS voice archive** in **Settings → Audio & Window → Voice Language** to toggle cleanly between English and Japanese voiceovers on USA/EUR ROMs.
 
 ---
 
@@ -75,7 +75,7 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
    | **macOS (Apple Silicon M1/M2/M3/M4)** | `uprising-recompiled-macos-arm64.dmg` | Open the `.dmg`, drag **Kid Icarus Uprising Recompiled.app** to **Applications**, and launch |
    | **Linux / Steam Deck / SteamOS (64-bit)** | `uprising-recompiled-linux-x64.tar.gz` | Extract the archive and run `./uprising-recompiled` *(built for `GLIBC <= 2.31`; works natively on SteamOS 3.4+ & Steam Linux Runtime)* |
 
-2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted USA ROM**—or just drag and drop your `.3ds`, `.cci`, or `.cia` file right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
+2. **Drop in your ROM (one-time setup):** On first launch, click **Select Decrypted ROM**—or just drag and drop your `.3ds`, `.cci`, `.zcci`, or `.cia` file (USA, European, or Japanese) right onto the window. Want everything kept in one folder? Toggle **Portable / Local Mode** right on the setup screen before importing.
 3. **Play!** Resolution and graphics presets are automatically tuned for your GPU on first launch, with **16:9 Widescreen** enabled by default.
    - Press **`Esc`** (or controller **`Select` / `Minus` / `Home`**) at any time to open **Pause & Settings** (graphics, widescreen, FPS limit, window mode, controls, **Mods & Texture Packs**, saves, portable storage, and updates).
    - Press **`F11`** to toggle fullscreen, **`F2`** to peek at the 3DS bottom screen, and **`P`** (or controller **`Start`**) to pause or skip cutscenes.
@@ -254,7 +254,7 @@ Open **Settings → Mods** to install and organize RomFS mods, ExeFS/IPS/BPS pat
 
 ### Portable Mode, 3DS Saves & One-Click Updates
 - **Portable / Local Storage Mode (Desktop):** Keep everything (ROM, saves, caches, logs, and settings) in a single portable folder with zero AppData writes—toggleable on first launch, via **Settings → System → Storage** (with safe background migration and optional AppData cleanup), or via `portable.txt` / `--portable`.
-- **3DS Save Import & Export:** Decrypted USA saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
+- **3DS Save Import & Export:** Decrypted 3DS saves (`00.SAV`, `01.SAV`, etc.) from **Checkpoint**, **JKSM**, **Citra**, and **Azahar** work directly on all platforms—with automatic backups before overwriting anything.
   - **PC / macOS / Steam Deck:** Open **Settings → System → Save Data** (`Import Save Files`, `Import Save Folder`, or `Export Save`).
   - **Nintendo Switch:** Drop `.SAV` files (or a Checkpoint folder) into `sdmc:/switch/uprisingnx/save/import/` or manage them in **Settings → Save & System**.
 - **Built-In Auto-Updater:** Checks GitHub Releases automatically and installs new versions with one click right from **Settings → System → Updates** (desktop) or **Settings → Save & System** (Switch)—including an optional snapshot/pre-release toggle for early builds.
@@ -327,7 +327,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 - **Which platforms and GPUs are supported?**
   **Windows** (10/11 64-bit), **macOS** (Apple Silicon, macOS 13+), **Linux & Steam Deck / SteamOS** (x86-64), **Nintendo Switch** (homebrew `.nro`), and **Android** (Beta APK in [Discussion #37](https://github.com/Angle-Brackets/UprisingRecompiled/discussions/37)). Windows and Linux require a **Vulkan 1.3**-capable GPU driver (with an OpenGL fallback); macOS Apple Silicon bundles MoltenVK over Metal 3 automatically.
 - **Which ROM regions and file formats work?**
-  Decrypted **USA** (`0004000000030100`) and **European** (`0004000000030200`, Multi-5) dumps in `.3ds`, `.cci`, `.zcci`, `.cia`, or `.cxi` format. Japanese ROMs are not supported as the base ROM yet, though you can import Japanese voices (from a decrypted Japanese ROM, Undub ROM, or LayerFS voice pack) in **Settings → Audio & Window** and switch between English and Japanese audio anytime.
+  Decrypted **USA** (`0004000000030100`), **European** (`0004000000030200`, Multi-5), and **Japanese** (`0004000000030000`) dumps in `.3ds`, `.cci`, `.zcci`, `.cia`, or `.cxi` format. On USA/EUR ROMs, you can also import Japanese voices (from a decrypted Japanese ROM, Undub ROM, or LayerFS voice pack) in **Settings → Audio & Window** and switch between English and Japanese audio anytime.
 - **Does it support mouse & keyboard, controllers, gyro, and Steam Deck?**
   Yes. It supports full mouse & keyboard aiming (with multi-key combo bindings), twin-stick gamepads, and native SDL3/HID/DSU gyro for **DualSense, DualShock 4, Switch Pro, Joy-Con (L+R), Nintendo Switch 2 USB controllers, Wii Remote + Nunchuk, and Steam Deck**.
 - **Can I import my 3DS / Citra / Azahar saves and install mods?**
@@ -344,7 +344,7 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
 <details>
 <summary>Architecture Overview, Design Decisions & Repository Layout</summary>
 
-The project is built around a shared multi-platform core: a **dual-architecture self-bootstrapping AOT compiler (`x86-64` & `AArch64`)**, a **3DS kernel & HLE runtime**, a **shared KIU UI/aiming crate (`kiu-common`)**, a **PICA200 → Vulkan 1.3 renderer**, and thin platform frontends for **Desktop** and **Nintendo Switch**.
+The project is built around a shared multi-platform core: a **dual-architecture self-bootstrapping AOT compiler (`x86-64` & `AArch64`)**, a **3DS kernel & HLE runtime**, a **shared KIU crate (`kiu-common`)** housing 16:9/21:9 layouts, aiming, regional hints, and **Native 60 FPS** AOT overrides, a **PICA200 → Vulkan 1.3 renderer** with an async present thread, and thin platform frontends for **Desktop**, **Android**, and **Nintendo Switch**.
 
 ```mermaid
 flowchart LR
@@ -353,41 +353,50 @@ flowchart LR
     classDef gpu fill:#6d28d9,stroke:#a78bfa,stroke-width:2px,color:#ffffff
     classDef fe fill:#0f766e,stroke:#2dd4bf,stroke-width:2px,color:#ffffff
 
-    ROM["Decrypted US 1.0 ROM\n(.cia / .3ds / .cci)"]:::aot --> AOT["zakuro-aot\nARMv6K/Thumb/VFPv2 ->\nx86-64 or AArch64 (runs once)"]:::aot
+    ROM["Decrypted USA / EUR / JPN ROM\n(.cia / .3ds / .cci / .zcci / .cxi)"]:::aot --> AOT["zakuro-aot\nARMv6K/Thumb/VFPv2 ->\nx86-64 or AArch64 (runs once)"]:::aot
 
-    AOT --> Cache["Arch-Keyed AOT Cache\n(aot_v1_<arch>_*.bin)"]:::aot
-    Cache -->|"VirtualAlloc / mmap /\nMAP_JIT / CodeMemory"| Core["zakuro-core\n3DS Kernel & HLE Services\n+ kiu_overrides.rs"]:::core
+    AOT --> Cache["Arch-Keyed AOT Cache\n(aot_v11_<arch>_*.aot / .bin)"]:::aot
+    Cache -->|"VirtualAlloc / mmap /\nMAP_JIT / CodeMemory"| Core["zakuro-core\n3DS Kernel · HLE Services\n4x HD Shared Font · GPU Thread"]:::core
 
-    Core <--> Kiu["kiu-common\n16:9 Layouts, Aiming,\nZ-Target & 493 Pipeline Keys"]:::core
-    Core --> GPU["zakuro-gpu\nPICA200 -> Vulkan 1.3\n+ Cranelift Vertex Shader JIT"]:::gpu
+    Kiu["kiu-common\n16:9/21:9 Layouts · Aiming · Z-Target\nRegional Hints · aot_overrides.rs\n(Native 60 FPS + Engine Guards)"]:::core <--> Core
+    Kiu -.->|"Hints & Overrides"| AOT
 
-    GPU --> VkPC["Desktop Vulkan 1.3\n(Win/Linux) & MoltenVK 1.4\n(macOS Metal)"]:::gpu
-    GPU --> VkNX["mesa-switch (NVK)\nVK_NN_vi_surface"]:::gpu
+    Core --> GPU["zakuro-gpu\nPICA200 -> Vulkan 1.3 / GL 3.3\nCranelift Shader JIT · TwinTape Replay\nFMV Upscaler · HD Texture Slabs"]:::gpu
+    GPU --> Present["zakuro-present\nAsync Vulkan Present Thread\n& CPU Screen Read Cache"]:::gpu
 
-    FePC["Desktop Frontend (platforms/pc)\nwinit · egui · gilrs · hidapi Gyro · cpal"]:::fe <--> Core
+    Present --> VkPC["Desktop Vulkan 1.3 / GL 3.3\n& MoltenVK 1.4 (macOS Metal)"]:::gpu
+    Present --> VkDroid["Android Vulkan 1.3\n& libadrenotools (Turnip)"]:::gpu
+    GPU --> VkNX["Switch mesa-switch (NVK)\nVK_NN_vi_surface"]:::gpu
+
+    FePC["Desktop Frontend (platforms/pc)\nwinit · egui · SDL3 · hidapi/DSU · cpal"]:::fe <--> Core
     FePC <--> Kiu
     FePC --> VkPC
+
+    FeDroid["Android Frontend (platforms/android)\nGameActivity · Multi-Touch · Dual-Screen\nOboe · SAF Saves"]:::fe <--> Core
+    FeDroid <--> Kiu
+    FeDroid --> VkDroid
 
     FeNX["Switch Frontend (platforms/nx)\nlibnx · WSOLA audren · OTA Updater"]:::fe <--> Core
     FeNX <--> Kiu
     FeNX --> VkNX
 ```
 
-- **Self-bootstrapping dual-arch AOT (`zakuro-aot`):** Lowers all `12.14 MB` of ARMv6K + Thumb-1 + VFPv2 directly into position-independent `x86-64` or `AArch64` machine code on first launch with 1.0× single-owner deduplication (`~87 MiB` on AArch64, fitting inside a single Horizon `CodeMemory` slot), literal-pool folding, host `MXCSR`/`FPCR` isolation, and 256,000+ differential ISA fuzz tests verified on both `x86-64` and real Apple Silicon `MAP_JIT` in CI.
-- **Direct gameplay hooks (`kiu_overrides.rs` & `kiu-common`):** Bypass the 3DS resistive touchscreen spring-damper for raw 1:1 mouse/stick/gyro/Z-target aiming and drive the unified 16:9 UI layouts cleanly across all platforms without patching the ROM on disk.
-- **PICA200 → Vulkan 1.3 + Arbitrary-`t` 3D Replay Interpolation (`zakuro-gpu`):** Translates PICA200 TEV combiners & raster state to Vulkan 1.3 (`dynamic_rendering`, `synchronization2`) across Desktop Vulkan, MoltenVK (Metal), and `mesa-switch` (NVK), compiles PICA200 vertex shaders via a multi-threaded Cranelift JIT, embeds **493 portable KIU pipeline warmup keys**, and uses a double-buffered device-local `TwinTape` replay engine for arbitrary-`t` high-FPS 3D interpolation (`30`–`240+` FPS).
-- **Input, Audio & Hardware Testing:** Desktop uses `winit` + `egui` + `gilrs` + direct `hidapi` IMU threads + `cpal`; Switch uses `libnx` + a dedicated **WSOLA** time-stretching `audren` audio thread and hardware-in-the-loop testing via [Kickstand](https://github.com/Angle-Brackets/kickstand) (excluded from releases via `KICKSTAND=0`).
+- **Self-bootstrapping dual-arch AOT (`zakuro-aot`):** Lowers the full ARMv6K + Thumb-1 + VFPv2 game binary directly into position-independent `x86-64` or `AArch64` machine code on first launch using regional function hint tables (`hints_kiu_{usa,eur,jpn}.bin`), 1.0× single-owner deduplication (`~87–92 MiB` on AArch64, fitting inside a single Horizon `CodeMemory` slot), literal-pool folding, host `MXCSR`/`FPCR` isolation, and 256,000+ differential ISA fuzz tests verified on both `x86-64` and real Apple Silicon `MAP_JIT` in CI.
+- **Native 60 FPS, engine guards & gameplay hooks (`kiu-common/src/aot_overrides.rs`):** Shared across PC, Android, and Switch, native AOT overrides bypass the 3DS resistive touchscreen spring-damper for raw 1:1 mouse/stick/gyro/Z-target aiming, power Darkshade's **Native 60 FPS** timing/audio/gameplay parity fixes and vanilla crash guards across USA/EUR/JPN ROMs, and drive the unified 16:9 / 21:9 UI layouts without patching the ROM on disk.
+- **PICA200 → Vulkan 1.3, Async Present & Arbitrary-`t` Replay (`zakuro-gpu`):** Translates PICA200 TEV combiners & raster state to Vulkan 1.3 (`dynamic_rendering`, `synchronization2`, with an OpenGL 3.3 desktop fallback) across Desktop Vulkan, MoltenVK (Metal), Android Vulkan / `libadrenotools` Turnip, and `mesa-switch` (NVK). Includes a multi-threaded Cranelift vertex shader JIT, persistent disk pipeline caches (`.bin` + `.keys`/`.keystr`) with async background compilation, a dedicated `zakuro-present` async presentation thread (on Desktop & Android), GPU compute depth downscaling, runtime edge-directed FMV upscaling, HD texture slab streaming, and a double-buffered device-local `TwinTape` replay engine for arbitrary-`t` high-FPS 3D interpolation (`30`–`240+` FPS).
+- **Platform Frontends, Input & Audio:** Desktop uses `winit` + `egui` + **SDL3** (`gilrs` fallback) + `hidapi`/DSU IMU threads + `cpal` + macOS Game Mode/QoS; Android uses Kotlin `GameActivity` (`UprisingActivity.kt`) + `winit`/`egui` + multi-touch HUD + `Presentation` dual-screen output + `libadrenotools` Turnip loading + Oboe (`cpal`); Switch uses `libnx` + a dedicated **WSOLA** time-stretching `audren` audio thread and hardware-in-the-loop testing via [Kickstand](https://github.com/Angle-Brackets/kickstand) (excluded from releases via `KICKSTAND=0`).
 
 | Path | Role |
 | --- | --- |
 | `platforms/pc/` | Desktop entry point (`uprising-recompiled`), Windows icon/subsystem, macOS bundle & Hardened Runtime entitlements |
+| `platforms/android/app/` & `platforms/android/rust/` | Android Kotlin `GameActivity` (`UprisingActivity.kt`), Gradle APK packaging, JNI bridge, dual-screen `Presentation`, SAF save picker, and `libadrenotools` loader |
 | `platforms/nx/rust/` & `platforms/nx/c/` | Switch frontend staticlib, `libnx` C shell, `CodeMemory` allocator, WSOLA `audren` audio, OTA updater |
-| `crates/kiu-common/` | Shared 16:9 UI layouts, state detection, aiming math, and 493 baked PICA200 pipeline keys |
-| `zakuro/crates/zakuro/` | Desktop shell (`winit` + `egui` parchment UI, `gilrs`, `hidapi` gyro, `cpal`, saves, auto-updater) |
-| `zakuro/crates/zakuro-aot/` | Dual-arch ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler, differential fuzz suite, and `kiu_overrides.rs` |
-| `zakuro/crates/zakuro-core/` | 3DS kernel, HLE services, memory bus, and RomFS/mod loader |
-| `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 renderer, Cranelift vertex shader JIT, and `TwinTape` arbitrary-`t` frame interpolation |
-| `zakuro/crates/zakuro-fs/` | `.cia` / `.3ds` / `.cci` / `.cxi` ROM parser and encryption validator |
+| `crates/kiu-common/` | Shared 16:9/21:9 UI layouts, state detection, aiming math, regional AOT hints (`usa`/`eur`/`jpn`), and `aot_overrides.rs` (Native 60 FPS + engine guards) |
+| `zakuro/crates/zakuro/` | Shared Desktop & Android shell (`winit` + `egui` parchment UI, SDL3/`gilrs`, `hidapi`/DSU gyro, `cpal`/Oboe, async presenter, macOS Game Mode, saves, auto-updater) |
+| `zakuro/crates/zakuro-aot/` | Dual-arch ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler (`FORMAT_VERSION = 11`) and differential fuzz suite |
+| `zakuro/crates/zakuro-core/` | 3DS kernel, dedicated GPU worker thread, HLE services (`nwm::UDS`, `ac:u`, `soc:U`, 4× HD shared font), memory bus, and RomFS/mod loader |
+| `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 / GL 3.3 renderer, Cranelift vertex shader JIT, `TwinTape` arbitrary-`t` interpolation, FMV upscaler, and HD texture slab streamer |
+| `zakuro/crates/zakuro-fs/` | `.cia` / `.3ds` / `.cci` / `.zcci` / `.cxi` ROM parser and encryption/truncation validator |
 
 </details>
 
@@ -404,7 +413,7 @@ flowchart LR
     classDef remote fill:#0f766e,stroke:#2dd4bf,stroke-width:2px,color:#ffffff
     classDef ui fill:#334155,stroke:#94a3b8,stroke-width:2px,color:#ffffff
 
-    KIU["KIU Together Mode\n(Nearby: 3v3 LvD / FFA)"]:::game --> UDS["nwm::UDS HLE\n(uds.rs + uds_frame.rs)\n802.11 Beacons · EAPoL · NodeMap\nUSA <-> EUR comm_id Bridge"]:::core
+    KIU["KIU Together Mode\n(Nearby: 3v3 LvD / FFA)"]:::game --> UDS["nwm::UDS HLE\n(uds.rs + uds_frame.rs)\n802.11 Beacons · EAPoL · NodeMap\nUSA <-> EUR <-> JPN comm_id Bridge"]:::core
 
     UDS <-->|"Virtual MAC +\n[type, ch, body]"| Link["Pluggable Room Link\n(room.rs: RoomBackend)\nFair-Play Guard · Live Ping"]:::core
 
@@ -421,7 +430,7 @@ flowchart LR
     Citra <--> EmuPeers["Citra / Azahar Rooms\n(Direct IP ENet Host)"]:::remote
 ```
 
-- **Authentic 802.11 UDS Framing & Cross-Region Play (`uds.rs` & `uds_frame.rs`):** Implements standard 3DS `nwm::UDS` management/data frames (beacons, auth/assoc, EAPoL Start/Logoff, `NodeMap`, and `802.2` LLC/SNAP `0x876D`/`0x888E` matching Azahar's `nwm_uds`), while transparently bridging **USA (`0x00030110`) ↔ EUR (`0x00030210`)** `wlan_comm_id` values so regions discover and join each other seamlessly.
+- **Authentic 802.11 UDS Framing & Cross-Region Play (`uds.rs` & `uds_frame.rs`):** Implements standard 3DS `nwm::UDS` management/data frames (beacons, auth/assoc, EAPoL Start/Logoff, `NodeMap`, and `802.2` LLC/SNAP `0x876D`/`0x888E` matching Azahar's `nwm_uds`), while transparently bridging **USA (`0x00030110`) ↔ EUR (`0x00030210`) ↔ JPN (`0x00030010`)** `wlan_comm_id` values so regions discover and join each other seamlessly.
 - **IP-Protected Public Rooms (`ws_room.rs` & `services/public-lobby-worker/`):** Runs on **Cloudflare Workers + Durable Objects** (`DirectoryDO` global lobby index + per-room `RoomDO` with **WebSocket Hibernation**, password salting/hashing, per-IP rate limiting, and batched binary UDS frames). Neither hosts nor players ever see each other's IP address.
 - **Zero-Port-Forwarding P2P (`p2p.rs`):** Uses encrypted **Iroh QUIC** — gameplay frames ride over **unreliable QUIC datagrams** (eliminating head-of-line blocking) while join/control/member events use reliable streams. Supports **Direct Hole-Punched P2P** for lowest ping or **Hide IP (`RelayOnly`)** through private cloud relays, with live `Direct` vs. `Relayed` path reporting.
 - **LAN & Legacy Emulator Interop (`room.rs`, `lan_discovery.rs`, `citra_room.rs`):** Local Wi-Fi rooms run direct TCP (`:24873`) with zero-config UDP broadcast discovery; legacy Citra/Azahar joining speaks UDP ENet (`network_version = 4`) using the exact same `uds_frame` packets.
@@ -429,7 +438,7 @@ flowchart LR
 
 | Path | Role |
 | --- | --- |
-| `zakuro/crates/zakuro-core/src/services/uds.rs` & `uds_frame.rs` | `nwm::UDS` HLE service, 802.11/EAPoL framing, and USA ↔ EUR `wlan_comm_id` bridging |
+| `zakuro/crates/zakuro-core/src/services/uds.rs` & `uds_frame.rs` | `nwm::UDS` HLE service, 802.11/EAPoL framing, and USA ↔ EUR ↔ JPN `wlan_comm_id` bridging |
 | `zakuro/crates/zakuro-core/src/room.rs` | Pluggable `RoomBackend` / `Link` abstraction, virtual MAC router, and LAN TCP room host/client |
 | `zakuro/crates/zakuro/src/p2p.rs` | Iroh QUIC P2P host/client, QUIC datagram gameplay path, hole-punching, and Hide-IP relay mode |
 | `zakuro/crates/zakuro/src/ws_room.rs` | Batched binary WebSocket room client & Public Rooms API client |

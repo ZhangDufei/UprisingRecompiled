@@ -275,6 +275,15 @@ static MOVIE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCHEDULER_PTR: AtomicU32 = AtomicU32::new(0);
 static SCHEDULER_REMAINDER: AtomicU32 = AtomicU32::new(0);
 static SCHEDULER_RATE_SYNCED: AtomicBool = AtomicBool::new(false);
+/// Remaining 60 Hz half-steps during which Continue's initial 2-console-frame checkpoint
+/// script window stays open so boss spawns (e.g. Ch. 25 Hades after Continue) are not
+/// suppressed when Native 60 FPS halves the initial update step from 2.0 to 1.0.
+static CHECKPOINT_OPEN_STEPS: AtomicU32 = AtomicU32::new(0);
+/// Live manager pointer (`r5` at `fn_checkpoint_set`) holding the suppression byte at `+0xAC4`.
+static CHECKPOINT_MGR_PTR: AtomicU32 = AtomicU32::new(0);
+/// Safety-net flag if `fn_event_dispatch` is ever preempted while `[mgr + 0xAC4]` is temporarily 0.
+static CHECKPOINT_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+const CHECKPOINT_SUPPRESS_OFF: u32 = 0xAC4;
 
 #[derive(Clone, Copy, Default)]
 struct GroundCarrySlot {
@@ -428,6 +437,9 @@ pub fn reset_60fps_runtime_state() {
     SCHEDULER_PTR.store(0, Ordering::Relaxed);
     SCHEDULER_REMAINDER.store(0, Ordering::Relaxed);
     SCHEDULER_RATE_SYNCED.store(false, Ordering::Relaxed);
+    CHECKPOINT_OPEN_STEPS.store(0, Ordering::Relaxed);
+    CHECKPOINT_MGR_PTR.store(0, Ordering::Relaxed);
+    CHECKPOINT_RESTORE_PENDING.store(false, Ordering::Relaxed);
     if let Ok(mut table) = GROUND_CARRY.lock() {
         table.clear();
     }
@@ -529,6 +541,11 @@ struct KiuAddresses {
     // File Select direct delete confirmation hooks (USA & EUR)
     fn_file_select_delete_tick: u32,
     fn_file_select_delete_chord: u32,
+    // Chapter 25 Great Sacred Treasure (`TruthShooter`) barrel roll input handler
+    fn_truth_shooter_barrel_roll: u32,
+    // Native 60 FPS Continue checkpoint window preservation (Ch. 25 Hades after Continue)
+    fn_checkpoint_set: u32,
+    fn_event_dispatch: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
@@ -562,7 +579,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 46] {
+    const fn override_addrs(self) -> [u32; 49] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -610,6 +627,9 @@ impl KiuAddresses {
             self.fn_idol_attach_award,
             self.fn_file_select_delete_tick,
             self.fn_file_select_delete_chord,
+            self.fn_truth_shooter_barrel_roll,
+            self.fn_checkpoint_set,
+            self.fn_event_dispatch,
         ]
     }
 }
@@ -661,6 +681,9 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_idol_attach_award: 0x002D_8DCC,
     fn_file_select_delete_tick: 0x0030_11BC,
     fn_file_select_delete_chord: 0x0033_7FD0,
+    fn_truth_shooter_barrel_roll: 0x004A_C364,
+    fn_checkpoint_set: 0x006E_28CC,
+    fn_event_dispatch: 0x0075_6D70,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -732,6 +755,9 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_idol_attach_award: 0x002D_8E64,
     fn_file_select_delete_tick: 0x0030_1254,
     fn_file_select_delete_chord: 0x0033_8068,
+    fn_truth_shooter_barrel_roll: 0x004A_C3FC,
+    fn_checkpoint_set: 0x006E_2A18,
+    fn_event_dispatch: 0x0075_6F08,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -803,6 +829,9 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_idol_attach_award: 0x002D_8CD0,
     fn_file_select_delete_tick: 0x0030_10C0,
     fn_file_select_delete_chord: 0x0033_7EC8,
+    fn_truth_shooter_barrel_roll: 0x004A_C25C,
+    fn_checkpoint_set: 0x006E_27CC,
+    fn_event_dispatch: 0x0075_6BE8,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
     fn_item_get_state: 0x0054_A298,
@@ -846,9 +875,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 46] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 46] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 46] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 49] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 49] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 49] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -865,7 +894,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 46] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 49] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -913,12 +942,15 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 46] {
         (R::ADDRS.fn_idol_attach_award, override_002d8dcc::<R>),
         (R::ADDRS.fn_file_select_delete_tick, override_003011bc::<R>),
         (R::ADDRS.fn_file_select_delete_chord, override_00337fd0::<R>),
+        (R::ADDRS.fn_truth_shooter_barrel_roll, override_004ac364::<R>),
+        (R::ADDRS.fn_checkpoint_set, override_006e28cc::<R>),
+        (R::ADDRS.fn_event_dispatch, override_00756d70::<R>),
     ]
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 46] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -1300,6 +1332,25 @@ const PLAYER_CANCELLABLE_TURNS: [(u32, u8); 2] = [(0x970, 5), (0xA80, 6)];
 const CAM_MGR_ACTIVE_MODE: u32 = 0x350;
 /// Normal free land camera mode (what `f_00703268` picks when an auto-turn yields).
 const CAM_MODE_FREE: u8 = 2;
+/// Mode 1 normal walk-follow / auto-pitch camera (`cam_mgr + 0x704`, updated by `f_007CAE30`).
+const CAM_MODE_NORMAL: u8 = 1;
+/// `[cam_mgr + 0x704]`: Mode 1 camera module (`+0x08` fade weight, `+0x0C` fade timer).
+const CAM_MGR_MODE1: u32 = 0x704;
+/// `[cam_mgr + 0x464]` (`cam_param + 0xB8`, `f32`): Mode 1 walk-follow strength refreshed each
+/// tick by `f_007DC0B4` and read solely by `f_007CAB04`. Setting `0.0` during manual on-foot
+/// mouse/stick play prevents Magnus/Dog/Girl's 100% strafe walk-follow (`[cam_mgr + 0xBC] == 0`)
+/// and Pit's diagonal drift from fighting the player's camera without touching Mode 9 or vehicles.
+const CAM_MGR_WALK_FOLLOW_STRENGTH: u32 = 0x464;
+/// Minimum lock-retention distance while holding Z-Target on foot so point-blank melee lunges
+/// (e.g. Magnus combos) do not drop or swap lock when overlapping an enemy hitbox.
+const ZTARGET_LOCKED_MIN_DIST_FOOT: f32 = 0.05;
+/// Horizontal pivot-to-target distance band over which Z-Target smoothly shifts its aim origin
+/// from the character pivot (`cam + 0x24..0x2C`) toward the camera eye (`cam + 0x00..0x08`),
+/// preventing `atan2` flip singularities during point-blank melee combos.
+const ZTARGET_MELEE_EYE_BLEND_START: f32 = 5.0;
+const ZTARGET_MELEE_EYE_BLEND_END: f32 = 2.0;
+/// Maximum per-tick (at 30 Hz) tight-hold angular step during point-blank melee combat.
+const ZTARGET_MELEE_MAX_STEP: f32 = 0.18;
 /// Aerial / Sky Jump / jump-pad camera mode (`cam_mgr + 0xBC0`, picked by `f_0080A474`).
 /// Unlike modes 5 and 6, `f_007462A4` also discards player camera deltas when mode 8 is
 /// active (`[sp + 4] == 8`), and `f_0080A474` gates on `[cam_info + 0xCC] == 0`
@@ -1436,14 +1487,88 @@ unsafe fn sync_land_cam_touch_before_mode_pick(
     }
 }
 
+/// Whether the host mailbox carries an active manual on-foot camera control command.
+#[inline]
+pub fn is_manual_land_camera_mark(mark: u32) -> bool {
+    matches!(
+        mark,
+        MOUSE_LOOK
+            | MOUSE_LOOK_FREE
+            | MOUSE_LOOK_RECENTER
+            | MOUSE_LOOK_HOLD
+            | MOUSE_LOOK_CENTER
+            | MOUSE_RETICLE_CENTER
+    )
+}
+
+/// Computes the Z-Target aim origin `(ox, oy, oz)` by smoothly blending from the character
+/// pivot `(px, py, pz)` toward the camera eye `(ex, ey, ez)` at point-blank melee range
+/// (`horiz < 5.0`), eliminating `atan2` flip singularities when lunging through an enemy.
+#[inline]
+pub fn ztarget_aim_origin(
+    px: f32,
+    py: f32,
+    pz: f32,
+    ex: f32,
+    ey: f32,
+    ez: f32,
+    tx: f32,
+    tz: f32,
+) -> (f32, f32, f32) {
+    let horiz = (tx - px).hypot(tz - pz);
+    if horiz < ZTARGET_MELEE_EYE_BLEND_START && ex.is_finite() && ey.is_finite() && ez.is_finite() {
+        let span = ZTARGET_MELEE_EYE_BLEND_START - ZTARGET_MELEE_EYE_BLEND_END;
+        let t = ((ZTARGET_MELEE_EYE_BLEND_START - horiz) / span).clamp(0.0, 1.0);
+        (px + (ex - px) * t, py + (ey - py) * t, pz + (ez - pz) * t)
+    } else {
+        (px, py, pz)
+    }
+}
+
+/// Computes the per-tick `(dyaw, dpitch)` step while tightly locked onto a Z-Target enemy,
+/// scaling for Native 60 FPS and smoothly damping point-blank melee swings (`horiz < 5.0`)
+/// so close-range combos never violently whip the camera.
+#[inline]
+pub fn ztarget_tight_step_rate(
+    yaw_err: f32,
+    pitch_err: f32,
+    horiz: f32,
+    is_60fps: bool,
+) -> (f32, f32) {
+    let rate_scale = if is_60fps { 0.5_f32 } else { 1.0_f32 };
+    if horiz < ZTARGET_MELEE_EYE_BLEND_START {
+        let cap = ZTARGET_MELEE_MAX_STEP * rate_scale;
+        (
+            slew_step_rate(yaw_err, is_60fps).clamp(-cap, cap),
+            slew_step_rate(pitch_err, is_60fps).clamp(-cap, cap),
+        )
+    } else {
+        let cap = ZTARGET_MAX_STEP * rate_scale;
+        (yaw_err.clamp(-cap, cap), pitch_err.clamp(-cap, cap))
+    }
+}
+
 /// Runs in `f_007462A4`, after this tick's camera mode was picked (`f_00703268`)
 /// and before the turn modules (`f_007F0660` / `f_00809F4C` / `f_0080A65C`) run:
 /// while the player steers, cancels the turns that hardware lets the player interrupt.
 unsafe fn yield_auto_turns_to_player(ctx: &mut Context, cam_mgr: u32) {
     let mark = unsafe { mem_read32(ctx, MAILBOX) };
     let reticle_steered = LAND_RETICLE_STEERED.swap(false, Ordering::Relaxed);
+    // No-reticle land actors (Ch 18 Magnus/Dog/Girl, Exo Tank) have `[reticle + 0xD5] == 1`,
+    // so `override_006d2abc` leaves `MAILBOX + 4/+8` unconsumed for `override_007462a4`.
+    // Inspect them here as well so mouse/stick steering still cancels auto-turns (#97).
+    let (mb_dx, mb_dy) = if mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
+        unsafe {
+            (
+                f32::from_bits(mem_read32(ctx, MAILBOX + 4)),
+                f32::from_bits(mem_read32(ctx, MAILBOX + 8)),
+            )
+        }
+    } else {
+        (0.0, 0.0)
+    };
     let (cam_dx, cam_dy) = unsafe { (read_f32(ctx, FREE_CAM_DX), read_f32(ctx, FREE_CAM_DY)) };
-    let input = reticle_steered || land_camera_steer_input(mark, 0.0, 0.0, cam_dx, cam_dy);
+    let input = reticle_steered || land_camera_steer_input(mark, mb_dx, mb_dy, cam_dx, cam_dy);
     let ticks = step_land_steer_hold(LAND_STEER_TICKS.load(Ordering::Relaxed), input);
     LAND_STEER_TICKS.store(ticks, Ordering::Relaxed);
     if !valid_heap_ptr(cam_mgr) {
@@ -1451,6 +1576,12 @@ unsafe fn yield_auto_turns_to_player(ctx: &mut Context, cam_mgr: u32) {
         return;
     }
     let steering = ticks > 0;
+    if steering {
+        unsafe {
+            mem_write8(ctx, cam_mgr + CAM_INFO_TOUCH_ACTIVE, 1);
+            mem_write32(ctx, cam_mgr + CAM_INFO_TOUCH_ELAPSED, 0);
+        }
+    }
     let mode8_enabled = unsafe { mem_read8(ctx, cam_mgr + CAM_MGR_MODE8_ENABLED) != 0 };
     let aerial_released = step_aerial_camera_release(
         LAND_AERIAL_CAMERA_RELEASED.load(Ordering::Relaxed),
@@ -1535,23 +1666,26 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 AIR_BATTLE_ACTIVE_TICKS.store(0, Ordering::Relaxed);
             }
 
+            let mark = mem_read32(ctx, MAILBOX);
+            if on_land {
+                // Bridge mouse/stick/gyro steering into `CAM_INFO_TOUCH_ACTIVE` even for
+                // no-reticle land actors (Ch 18 Magnus/Dog/Girl, Exo Tank) where `[reticle + 0xD5] == 1`.
+                let (steer_dx, steer_dy) = if mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
+                    (
+                        f32::from_bits(mem_read32(ctx, MAILBOX + 4)),
+                        f32::from_bits(mem_read32(ctx, MAILBOX + 8)),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                sync_land_cam_touch_before_mode_pick(ctx, cam_mgr, mark, steer_dx, steer_dy);
+            }
+
             if mem_read8(ctx, reticle + 0xD5) == 0 {
                 // Keep KIU's aiming reticle active/visible even while the touchscreen stylus is up.
                 let flags84 = mem_read32(ctx, reticle + 0x84);
                 mem_write32(ctx, reticle + 0x84, flags84 | 2);
 
-                let mark = mem_read32(ctx, MAILBOX);
-                if on_land {
-                    let (steer_dx, steer_dy) = if mark == MOUSE_LOOK || mark == MOUSE_LOOK_FREE {
-                        (
-                            f32::from_bits(mem_read32(ctx, MAILBOX + 4)),
-                            f32::from_bits(mem_read32(ctx, MAILBOX + 8)),
-                        )
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    sync_land_cam_touch_before_mode_pick(ctx, cam_mgr, mark, steer_dx, steer_dy);
-                }
                 if mark == MOUSE_LOOK_RECENTER
                     || mark == MOUSE_LOOK_HOLD
                     || mark == MOUSE_LOOK_CENTER
@@ -1622,7 +1756,7 @@ def_override!(fn override_006d2abc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         mem_write32(ctx, reticle + 0xA8, y.to_bits());
                     }
                 }
-            } else {
+            } else if !on_land {
                 LAND_AERIAL_CAMERA_RELEASED.store(false, Ordering::Relaxed);
             }
         }
@@ -2272,6 +2406,12 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
         let mut direct_angles: Option<(f32, f32)> = None;
         let mark = mem_read32(&mut ec.ctx, MAILBOX);
+        if cam_ok && !in_vehicle && is_manual_land_camera_mark(mark) {
+            // Suppress Mode 1 walk-follow (`f_007CAB04`, sole consumer of `cam_mgr + 0x464`)
+            // during manual on-foot mouse/stick play so Magnus/Dog/Girl's 100% strafe pull
+            // (and Pit's diagonal drift) never fights player aiming (#97).
+            mem_write32(&mut ec.ctx, (cam - 0x278) + CAM_MGR_WALK_FOLLOW_STRENGTH, 0);
+        }
         let mut free_dx = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DX));
         let mut free_dy = f32::from_bits(mem_read32(&mut ec.ctx, FREE_CAM_DY));
         mem_write32(&mut ec.ctx, FREE_CAM_DX, 0);
@@ -2324,6 +2464,9 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 
             let pit_entity = mem_read32(&mut ec.ctx, cam - 0x1B8);
             let mut pit_yaw = read_f32(&mut ec.ctx, cam - 0x178);
+            let ex = read_f32(&mut ec.ctx, cam + 0x00);
+            let ey = read_f32(&mut ec.ctx, cam + 0x04);
+            let ez = read_f32(&mut ec.ctx, cam + 0x08);
             let px = read_f32(&mut ec.ctx, cam + 0x24);
             let py = read_f32(&mut ec.ctx, cam + 0x28);
             let pz = read_f32(&mut ec.ctx, cam + 0x2C);
@@ -2478,12 +2621,18 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 let mut goal_yaw = zstate(&mut ec.plugin_state).fallback_yaw;
                 let mut goal_pitch = 0.0_f32;
                 let mut have_goal = false;
+                let mut target_pivot_horiz = f32::INFINITY;
 
                 if zstate(&mut ec.plugin_state).locked_entity != 0 {
                     let locked_entity = zstate(&mut ec.plugin_state).locked_entity;
                     let locked_part = zstate(&mut ec.plugin_state).locked_part;
                     let lost_ticks = zstate(&mut ec.plugin_state).lost_ticks;
                     let range = if holding { ZTARGET_HOLD_MAX_RANGE } else { ZTARGET_MAX_RANGE };
+                    let lock_min_dist = if holding && !in_vehicle {
+                        ZTARGET_LOCKED_MIN_DIST_FOOT
+                    } else {
+                        min_dist
+                    };
                     let live = if pos_ok {
                         match is_live_target(
                             &mut ec.ctx,
@@ -2497,7 +2646,7 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                             aim_fy,
                             aim_fz,
                             locked_part,
-                            min_dist,
+                            lock_min_dist,
                             range,
                             true,
                         ) {
@@ -2520,7 +2669,7 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                                     aim_fy,
                                     aim_fz,
                                     locked_part,
-                                    min_dist,
+                                    lock_min_dist,
                                     range,
                                     false,
                                 );
@@ -2539,7 +2688,9 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         None
                     };
                     if let Some((tx, ty, tz)) = live {
-                        let (dx, dy, dz) = (tx - px, ty - py, tz - pz);
+                        target_pivot_horiz = (tx - px).hypot(tz - pz);
+                        let (ox, oy, oz) = ztarget_aim_origin(px, py, pz, ex, ey, ez, tx, tz);
+                        let (dx, dy, dz) = (tx - ox, ty - oy, tz - oz);
                         goal_yaw = dx.atan2(dz);
                         // Compensate for KIU's vertical crosshair offset (`f_005928B0`) so the
                         // locked hitbox lands squarely inside Pit's reticle rather than below it.
@@ -2585,7 +2736,9 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                             None
                         };
                         if let Some((tx, ty, tz)) = next_center {
-                            let (dx, dy, dz) = (tx - px, ty - py, tz - pz);
+                            target_pivot_horiz = (tx - px).hypot(tz - pz);
+                            let (ox, oy, oz) = ztarget_aim_origin(px, py, pz, ex, ey, ez, tx, tz);
+                            let (dx, dy, dz) = (tx - ox, ty - oy, tz - oz);
                             goal_yaw = dx.atan2(dz);
                             goal_pitch = ((-dy).atan2(dx.hypot(dz)) + pitch_off)
                                 .clamp(-ZTARGET_PITCH_LIMIT, ZTARGET_PITCH_LIMIT);
@@ -2613,9 +2766,11 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                                 && pitch_err.abs() < ZTARGET_TIGHT_LOCK_RAD));
                     let (dyaw, dpitch) = if tight_hold {
                         z.locked_on = 1;
-                        (
-                            yaw_err.clamp(-ZTARGET_MAX_STEP, ZTARGET_MAX_STEP),
-                            pitch_err.clamp(-ZTARGET_MAX_STEP, ZTARGET_MAX_STEP),
+                        ztarget_tight_step_rate(
+                            yaw_err,
+                            pitch_err,
+                            target_pivot_horiz,
+                            native_60fps_active(),
                         )
                     } else {
                         (slew_step(yaw_err), slew_step(pitch_err))
@@ -2702,6 +2857,16 @@ def_override!(fn override_007462a4<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                     mem_write32(&mut ec.ctx, ctrl + 0x38, 0);
                 }
                 suppress_native_recenter(&mut ec.ctx, cam);
+                if cam_ok {
+                    // Yield Mode 1 (`f_007CAE30`, runs immediately after `f_007462A4`) so its
+                    // auto-pitch (`0x007CAFFC`) and walk-follow cannot fight Z-Target angles (#97).
+                    let cam_mgr = cam - 0x278;
+                    mem_write32(&mut ec.ctx, cam_mgr + CAM_MGR_MODE1 + TURN_FADE, 0);
+                    mem_write32(&mut ec.ctx, cam_mgr + CAM_MGR_MODE1 + TURN_FADE_ELAPSED, 0);
+                    if mem_read8(&mut ec.ctx, cam_mgr + CAM_MGR_ACTIVE_MODE) == CAM_MODE_NORMAL {
+                        mem_write8(&mut ec.ctx, cam_mgr + CAM_MGR_ACTIVE_MODE, CAM_MODE_FREE);
+                    }
+                }
                 apply_cam_angles(&mut ec.ctx, cam, new_yaw, new_pitch);
             } else if cam_ok && dist_modified {
                 let dist = read_f32(&mut ec.ctx, cam + 0x30);
@@ -3580,6 +3745,149 @@ def_override!(fn override_004e3774<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                 mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x48), sx.to_bits());
                 mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x4C), sy.to_bits());
                 mem_write32(&mut ec.ctx, glide_ptr.wrapping_add(0x50), 0.0_f32.to_bits());
+            }
+            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
+            if new_ctrl != ctrl {
+                mem_write32(&mut ec.ctx, SPRINT_CTRL, new_ctrl);
+            }
+        }
+    }
+});
+
+/// Last observed `TruthShooter` (Chapter 25 Great Sacred Treasure) form `moveSpeed`
+/// (default `600.0`, from `actor_param::TruthShooterParam` `moveSpeed_` at `0x0068_2E84`).
+/// Unlike Pit's `Glider`, `TruthShooter::StPerform` copies `[r0 + 0x40..0x48]` directly
+/// without normalizing, so neutral-stick manual rolls seed `(nx * speed, ny * speed, 0.0)`.
+static LAST_TRUTH_SHOOTER_SPEED: AtomicU32 = AtomicU32::new(600.0_f32.to_bits());
+
+#[inline]
+pub fn truth_shooter_roll_speed(
+    prev_speed: f32,
+    stick_x: f32,
+    stick_y: f32,
+    vx: f32,
+    vy: f32,
+) -> f32 {
+    let fallback = if prev_speed.is_finite() && (50.0..=5000.0).contains(&prev_speed) {
+        prev_speed
+    } else {
+        600.0
+    };
+    if stick_x.is_finite() && stick_y.is_finite() && vx.is_finite() && vy.is_finite() {
+        let stick_mag = stick_x.hypot(stick_y);
+        let vel_mag = vx.hypot(vy);
+        if stick_mag >= 0.1 && vel_mag > 1.0 {
+            return (vel_mag / stick_mag).clamp(50.0, 5000.0);
+        }
+    }
+    fallback
+}
+
+// Chapter 25 Great Sacred Treasure (`TruthShooter`) barrel roll input handler
+// (`0x004A_C364` USA / `0x004A_C3FC` EUR / `0x004A_C25C` JPN), called from all 7
+// `TruthShooter` flight/shoot states (`StGlide`, `StAirShoot*`, `StPerform`).
+//
+// `TruthShooter` has its own clone of the 120-degree stick-reversal barrel roll detector
+// separate from Pit's `Glider` (`0x004E_3774`), with cooldown at `[r0 + 0x64]`, unnormalized
+// target velocity at `[r0 + 0x40..0x48]`, and no `[roll_state + 0x1A]` lock flag.
+def_override!(fn override_004ac364<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    const ROLL_SENTINEL: u8 = 0xFE;
+    unsafe {
+        let ec = &mut *aot_ctx;
+        let shooter_ptr = ec.ctx.r[0];
+        let roll_state_ptr = ec.ctx.r[1];
+        let input_ctx_ptr = ec.ctx.r[2];
+        let time_ctx_ptr = ec.ctx.r[3];
+
+        let state_valid = valid_guest_ptr(roll_state_ptr);
+        let pre_ctrl = mem_read32(&mut ec.ctx, SPRINT_CTRL);
+        let need_sentinel = state_valid && (pre_ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) != 0;
+        let old_roll = if need_sentinel {
+            let prev = mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18));
+            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), ROLL_SENTINEL);
+            prev
+        } else {
+            0
+        };
+
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_truth_shooter_barrel_roll);
+        if !completed || !state_valid {
+            if need_sentinel {
+                let ec = &mut *aot_ctx;
+                if mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18)) == ROLL_SENTINEL {
+                    mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), old_roll);
+                }
+            }
+            return;
+        }
+
+        let ec = &mut *aot_ctx;
+        let post_roll = mem_read8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18));
+        if need_sentinel && post_roll == ROLL_SENTINEL {
+            // Early-returned before `0x004A_C644` (`[r0 + 0x8D] != 0` or `([status + 0x98] & 0x44) != 0`);
+            // restore untouched roll byte and exit cleanly.
+            mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), old_roll);
+            return;
+        }
+
+        if !valid_guest_ptr(shooter_ptr)
+            || !valid_guest_ptr(input_ctx_ptr)
+            || !valid_guest_ptr(time_ctx_ptr)
+        {
+            return;
+        }
+
+        let stick_ptr = mem_read32(&mut ec.ctx, input_ctx_ptr.wrapping_add(0x30));
+        if !valid_guest_ptr(stick_ptr) {
+            return;
+        }
+        let stick_x = read_f32(&mut ec.ctx, stick_ptr.wrapping_add(0x08));
+        let stick_y = read_f32(&mut ec.ctx, stick_ptr.wrapping_add(0x0C));
+        store_last_air_dodge_dir(stick_x, stick_y);
+
+        let vx = read_f32(&mut ec.ctx, shooter_ptr.wrapping_add(0x40));
+        let vy = read_f32(&mut ec.ctx, shooter_ptr.wrapping_add(0x44));
+        let vz = read_f32(&mut ec.ctx, shooter_ptr.wrapping_add(0x48));
+        let prev_speed = f32::from_bits(LAST_TRUTH_SHOOTER_SPEED.load(Ordering::Relaxed));
+        let speed = truth_shooter_roll_speed(prev_speed, stick_x, stick_y, vx, vy);
+        LAST_TRUTH_SHOOTER_SPEED.store(speed.to_bits(), Ordering::Relaxed);
+
+        let ctrl = mem_read32(&mut ec.ctx, SPRINT_CTRL);
+        if (ctrl & SPRINT_FLAG_AIR_SUPPRESS_ROLL) == 0 {
+            return;
+        }
+
+        // Suppress any native stick-reversal barrel roll trigger written by `orig_body`.
+        mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), KIU_AIR_ROLL_NONE);
+
+        // Verify `TruthShooter`'s active-flight input guards (`[input_ctx + 0x2D] != 0`, `dt > 0`).
+        let dt = read_f32(&mut ec.ctx, time_ctx_ptr.wrapping_add(12));
+        let input_enabled = mem_read8(&mut ec.ctx, input_ctx_ptr.wrapping_add(0x2D)) != 0;
+        if !dt.is_finite() || dt <= 0.0 || !input_enabled {
+            return;
+        }
+
+        let new_timer_bits = mem_read32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x04));
+        if f32::from_bits(new_timer_bits) > 1000.0 {
+            mem_write32(&mut ec.ctx, roll_state_ptr.wrapping_add(0x04), 0.0_f32.to_bits());
+        }
+
+        let cooldown = read_f32(&mut ec.ctx, shooter_ptr.wrapping_add(0x64));
+        let (roll_cmd, new_ctrl, seed) = air_barrel_roll_override_decision(
+            ctrl,
+            stick_x,
+            stick_y,
+            load_last_air_dodge_dir(),
+            cooldown,
+            vx,
+            vy,
+            vz,
+        );
+        if roll_cmd != KIU_AIR_ROLL_NONE {
+            if let Some((nx, ny)) = seed {
+                mem_write32(&mut ec.ctx, shooter_ptr.wrapping_add(0x40), (nx * speed).to_bits());
+                mem_write32(&mut ec.ctx, shooter_ptr.wrapping_add(0x44), (ny * speed).to_bits());
+                mem_write32(&mut ec.ctx, shooter_ptr.wrapping_add(0x48), 0.0_f32.to_bits());
             }
             mem_write8(&mut ec.ctx, roll_state_ptr.wrapping_add(0x18), roll_cmd);
             if new_ctrl != ctrl {
@@ -4936,18 +5244,84 @@ def_override!(fn override_0091669c<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+/// Advances Continue's 2-console-frame checkpoint open window once per game step.
+/// At Native 60 FPS (`step = 1.0`), keeps `fn_event_dispatch` open through the second half-step
+/// (`2 -> 1 -> 0`) so checkpoint boss spawns (e.g. Ch. 25 Hades) run just like stock 30 FPS.
+#[inline]
+unsafe fn step_checkpoint_open_window(ctx: &mut Context, sixty_fps: bool) {
+    let prev = CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed);
+    let next = if sixty_fps { prev.saturating_sub(1) } else { 0 };
+    if next != prev {
+        CHECKPOINT_OPEN_STEPS.store(next, Ordering::Relaxed);
+    }
+    if next == 0 && CHECKPOINT_RESTORE_PENDING.swap(false, Ordering::Relaxed) {
+        let mgr = CHECKPOINT_MGR_PTR.load(Ordering::Relaxed);
+        if valid_kiu_ptr(mgr) && mem_read8(ctx, mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF)) == 0 {
+            mem_write8(ctx, mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF), 1);
+        }
+    }
+}
+
 // `fn_step_apply` (`0x0060_7A4C` USA / `0x0060_7B98` EUR)
 def_override!(fn override_00607a4c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let ctx = &mut (*aot_ctx).ctx;
         let present = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
         sync_60fps_from_present(ctx, present);
+        let sixty = native_60fps_active();
+        step_checkpoint_open_window(ctx, sixty);
         let clock = ctx.r[0];
         if valid_kiu_ptr(clock) {
-            let step: f32 = if native_60fps_active() { 1.0 } else { 2.0 };
+            let step: f32 = if sixty { 1.0 } else { 2.0 };
             mem_write32(ctx, clock.wrapping_add(32), step.to_bits());
         }
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_step_apply);
+    }
+});
+
+// `fn_checkpoint_set` (mid-function, non-loop, idempotent: `strb r0, [r5, #0xAC4]`
+// at `0x006E_28CC` USA / `0x006E_2A18` EUR / `0x006E_27CC` JPN).
+// Continue sets the checkpoint suppression flag after the first script dispatch. At stock 30 FPS
+// that first dispatch already spanned 2 console frames; at Native 60 FPS (1 console frame/step)
+// we keep `fn_event_dispatch` open for the remaining half-step so Ch. 25 Hades still spawns.
+def_override!(fn override_006e28cc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if native_60fps_active() {
+            let mgr = (*aot_ctx).ctx.r[5];
+            if valid_kiu_ptr(mgr) {
+                CHECKPOINT_MGR_PTR.store(mgr, Ordering::Relaxed);
+                CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+                CHECKPOINT_RESTORE_PENDING.store(false, Ordering::Relaxed);
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_checkpoint_set);
+    }
+});
+
+// `fn_event_dispatch` (clean function entry: `0x0075_6D70` USA / `0x0075_6F08` EUR / `0x0075_6BE8` JPN).
+// While `CHECKPOINT_OPEN_STEPS > 0` under Native 60 FPS, temporarily hides `[mgr + 0xAC4]` from
+// this dispatcher's loop (leaving the stored flag intact for all other callers after return).
+def_override!(fn override_00756d70<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if native_60fps_active() && CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed) > 0 {
+            let mgr = CHECKPOINT_MGR_PTR.load(Ordering::Relaxed);
+            if valid_kiu_ptr(mgr) {
+                let flag_addr = mgr.wrapping_add(CHECKPOINT_SUPPRESS_OFF);
+                let saved = mem_read8(&mut (*aot_ctx).ctx, flag_addr);
+                if saved != 0 {
+                    mem_write8(&mut (*aot_ctx).ctx, flag_addr, 0);
+                    CHECKPOINT_RESTORE_PENDING.store(true, Ordering::Relaxed);
+                    let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_event_dispatch);
+                    if completed && CHECKPOINT_RESTORE_PENDING.swap(false, Ordering::Relaxed) {
+                        if mem_read8(&mut (*aot_ctx).ctx, flag_addr) == 0 {
+                            mem_write8(&mut (*aot_ctx).ctx, flag_addr, saved);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_event_dispatch);
     }
 });
 
@@ -6430,8 +6804,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 46);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 46);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -6606,8 +6980,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 46);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 46);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -6943,5 +7317,95 @@ mod tests {
         set_together_active(false);
         set_native_60fps_wanted(false);
         reset_60fps_runtime_state();
+    }
+
+    #[test]
+    fn truth_shooter_barrel_roll_addrs_and_speed_tracking() {
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[46], 0x004A_C364);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[46], 0x004A_C3FC);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[46], 0x004A_C25C);
+        assert_eq!(USA_ADDRS.fn_truth_shooter_barrel_roll, 0x004A_C364);
+        assert_eq!(EUR_ADDRS.fn_truth_shooter_barrel_roll, 0x004A_C3FC);
+        assert_eq!(JPN_ADDRS.fn_truth_shooter_barrel_roll, 0x004A_C25C);
+
+        // Moving at half stick with velocity 300 recovers moveSpeed = 600.
+        assert!((truth_shooter_roll_speed(600.0, 0.5, 0.0, 300.0, 0.0) - 600.0).abs() < 1e-3);
+        // Pursuit / Ultralight form moving faster updates speed cleanly.
+        assert!((truth_shooter_roll_speed(600.0, 1.0, 0.0, 900.0, 0.0) - 900.0).abs() < 1e-3);
+        // Neutral stick keeps previous speed instead of collapsing toward 0.
+        assert!((truth_shooter_roll_speed(900.0, 0.0, 0.0, 0.0, 0.0) - 900.0).abs() < 1e-3);
+        // Non-finite fallback recovers default 600.0.
+        assert!((truth_shooter_roll_speed(f32::NAN, 0.0, 0.0, 0.0, 0.0) - 600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn magnus_camera_and_melee_ztarget_stabilization() {
+        assert!(is_manual_land_camera_mark(MOUSE_LOOK));
+        assert!(is_manual_land_camera_mark(MOUSE_LOOK_FREE));
+        assert!(is_manual_land_camera_mark(MOUSE_LOOK_HOLD));
+        assert!(is_manual_land_camera_mark(MOUSE_LOOK_RECENTER));
+        assert!(!is_manual_land_camera_mark(MOUSE_AIM));
+        assert!(!is_manual_land_camera_mark(0));
+
+        // Far target keeps character pivot unchanged.
+        let (ox, oy, oz) = ztarget_aim_origin(0.0, 1.0, 0.0, 0.0, 2.0, -7.5, 0.0, 12.0);
+        assert_eq!((ox, oy, oz), (0.0, 1.0, 0.0));
+
+        // Point-blank melee overlap (target at pivot) shifts fully to camera eye (7.5 behind),
+        // keeping atan2(dx, dz) pointing smoothly forward instead of flipping 180 deg.
+        let (ox, oy, oz) = ztarget_aim_origin(0.0, 1.0, 0.0, 0.0, 2.0, -7.5, 0.0, 0.1);
+        assert!((ox - 0.0).abs() < 1e-5 && (oy - 2.0).abs() < 1e-5 && (oz + 7.5).abs() < 1e-5);
+        let yaw = (0.0 - ox).atan2(0.1 - oz);
+        assert!(yaw.abs() < 1e-4, "overlapping target must keep stable forward yaw, got {yaw}");
+
+        // Mid-blend at horiz = 3.5 (halfway between 5.0 and 2.0) sits halfway to eye.
+        let (_, _, oz_mid) = ztarget_aim_origin(0.0, 1.0, 0.0, 0.0, 2.0, -7.5, 0.0, 3.5);
+        assert!((oz_mid + 3.75).abs() < 1e-4);
+
+        // Tight hold scales by 0.5 at 60 FPS and damps point-blank melee snaps.
+        let (dy30_far, _) = ztarget_tight_step_rate(1.0, 0.0, 10.0, false);
+        let (dy60_far, _) = ztarget_tight_step_rate(1.0, 0.0, 10.0, true);
+        assert!((dy30_far - ZTARGET_MAX_STEP).abs() < 1e-5);
+        assert!((dy60_far - ZTARGET_MAX_STEP * 0.5).abs() < 1e-5);
+
+        let (dy30_melee, _) = ztarget_tight_step_rate(1.0, 0.0, 1.5, false);
+        let (dy60_melee, _) = ztarget_tight_step_rate(1.0, 0.0, 1.5, true);
+        assert!(dy30_melee <= ZTARGET_MELEE_MAX_STEP + 1e-5);
+        assert!(dy60_melee <= ZTARGET_MELEE_MAX_STEP * 0.5 + 1e-5);
+        assert!(dy60_melee < dy30_melee);
+    }
+
+    #[test]
+    fn checkpoint_continue_window_stays_open_for_two_60hz_half_steps() {
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[47], 0x006E_28CC);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[47], 0x006E_2A18);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[47], 0x006E_27CC);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[48], 0x0075_6D70);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[48], 0x0075_6F08);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[48], 0x0075_6BE8);
+
+        reset_60fps_runtime_state();
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        // Frame K+1 (second 1.0-frame half-step): 2 -> 1 (still open!)
+        unsafe { step_checkpoint_open_window(&mut ctx, true) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 1);
+        // Frame K+2 (third 1.0-frame step): 1 -> 0 (now closed!)
+        unsafe { step_checkpoint_open_window(&mut ctx, true) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+
+        // At 30 FPS, any pending open window closes immediately on the next step.
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        unsafe { step_checkpoint_open_window(&mut ctx, false) };
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+
+        // Reset on load clears everything.
+        CHECKPOINT_OPEN_STEPS.store(2, Ordering::Relaxed);
+        CHECKPOINT_MGR_PTR.store(0x0800_1000, Ordering::Relaxed);
+        CHECKPOINT_RESTORE_PENDING.store(true, Ordering::Relaxed);
+        reset_60fps_runtime_state();
+        assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
+        assert_eq!(CHECKPOINT_MGR_PTR.load(Ordering::Relaxed), 0);
+        assert!(!CHECKPOINT_RESTORE_PENDING.load(Ordering::Relaxed));
     }
 }

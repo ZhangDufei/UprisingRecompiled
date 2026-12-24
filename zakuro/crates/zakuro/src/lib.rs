@@ -36,6 +36,7 @@ mod recomp_ach;
 mod recompile;
 mod report;
 mod saves;
+mod screen_awake;
 #[cfg(not(target_os = "android"))]
 mod sdl_pad;
 mod settings;
@@ -152,6 +153,15 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
         .inspect_err(|error| log::warn!("no sound, {error}"))
         .ok();
     state.apply_volume();
+    if let Some(audio) = &state.audio {
+        log::info!(
+            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            audio.output_rate(),
+            state.settings.mute,
+            state.settings.volume * 100.0,
+            state.settings.voice_volume * 100.0,
+        );
+    }
 
     let mut builder = EventLoop::builder();
     builder.with_android_app(app);
@@ -262,19 +272,91 @@ fn macos_thread_role(role: &str, _index: usize) {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_objc {
-    use std::ffi::{c_char, c_void};
+pub(crate) mod macos_objc {
+    use std::ffi::{CStr, c_char, c_void};
 
     #[link(name = "Foundation", kind = "framework")]
     extern "C" {}
 
     #[link(name = "objc")]
     extern "C" {
-        pub fn objc_getClass(name: *const c_char) -> *mut c_void;
-        pub fn sel_registerName(name: *const c_char) -> *mut c_void;
-        pub fn objc_msgSend();
-        pub fn objc_autoreleasePoolPush() -> *mut c_void;
-        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    /// RAII wrapper around `NSProcessInfo`'s `beginActivityWithOptions:reason:`
+    /// / `endActivity:` assertion.
+    pub(crate) struct ActivityGuard {
+        process_info: *mut c_void,
+        activity: *mut c_void,
+    }
+
+    impl ActivityGuard {
+        pub(crate) fn acquire(options: u64, reason: &CStr) -> Option<Self> {
+            type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+            type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
+            type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
+
+            // SAFETY: All Objective-C runtime lookups and non-variadic `objc_msgSend` casts follow
+            // Apple's Foundation ABI inside an explicit autorelease pool.
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let mut process_info = std::ptr::null_mut();
+                let mut activity = std::ptr::null_mut();
+
+                let ns_process_info_cls = objc_getClass(c"NSProcessInfo".as_ptr());
+                let ns_string_cls = objc_getClass(c"NSString".as_ptr());
+                if !ns_process_info_cls.is_null() && !ns_string_cls.is_null() {
+                    let msg_send = objc_msgSend as *const c_void;
+                    let send0: MsgSend0 = std::mem::transmute(msg_send);
+                    let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
+                    let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
+
+                    let sel_process_info = sel_registerName(c"processInfo".as_ptr());
+                    let sel_str = sel_registerName(c"stringWithUTF8String:".as_ptr());
+                    let sel_begin = sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
+                    let sel_retain = sel_registerName(c"retain".as_ptr());
+
+                    process_info = send0(ns_process_info_cls, sel_process_info);
+                    let reason_str = send_cstr(ns_string_cls, sel_str, reason.as_ptr());
+                    if !process_info.is_null() && !reason_str.is_null() {
+                        let tok = send_begin(process_info, sel_begin, options, reason_str);
+                        if !tok.is_null() {
+                            activity = send0(tok, sel_retain);
+                        }
+                    }
+                }
+                objc_autoreleasePoolPop(pool);
+                if process_info.is_null() || activity.is_null() {
+                    None
+                } else {
+                    Some(Self { process_info, activity })
+                }
+            }
+        }
+    }
+
+    impl Drop for ActivityGuard {
+        fn drop(&mut self) {
+            type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+            type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+            // SAFETY: Matches the retained activity token returned by `beginActivityWithOptions:reason:`.
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let msg_send = objc_msgSend as *const c_void;
+                let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
+                let send_release: MsgSendVoid = std::mem::transmute(msg_send);
+                let sel_end = sel_registerName(c"endActivity:".as_ptr());
+                let sel_release = sel_registerName(c"release".as_ptr());
+                send_end(self.process_info, sel_end, self.activity);
+                send_release(self.activity, sel_release);
+                objc_autoreleasePoolPop(pool);
+            }
+        }
     }
 }
 
@@ -282,85 +364,21 @@ mod macos_objc {
 /// `NSProcessInfo` `NSActivityUserInitiated | NSActivityLatencyCritical` assertion against App Nap.
 #[cfg(target_os = "macos")]
 struct MacOsPerfGuard {
-    process_info: *mut std::ffi::c_void,
-    activity: *mut std::ffi::c_void,
+    _activity: Option<macos_objc::ActivityGuard>,
 }
 
 #[cfg(target_os = "macos")]
 impl MacOsPerfGuard {
     fn acquire() -> Self {
-        use std::ffi::{c_char, c_void};
-
-        type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-        type MsgSend1Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void;
-        type MsgSendU64Ptr = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, *mut c_void) -> *mut c_void;
-
         macos_set_current_thread_qos(MACOS_QOS_USER_INTERACTIVE);
         let _ = zakuro_gpu::THREAD_ROLE.set(macos_thread_role);
-
-        // SAFETY: All Objective-C runtime lookups and non-variadic `objc_msgSend` casts follow
-        // Apple's Foundation ABI inside an explicit autorelease pool.
-        unsafe {
-            let pool = macos_objc::objc_autoreleasePoolPush();
-            let mut process_info = std::ptr::null_mut();
-            let mut activity = std::ptr::null_mut();
-
-            let ns_process_info_cls = macos_objc::objc_getClass(c"NSProcessInfo".as_ptr());
-            let ns_string_cls = macos_objc::objc_getClass(c"NSString".as_ptr());
-            if !ns_process_info_cls.is_null() && !ns_string_cls.is_null() {
-                let msg_send = macos_objc::objc_msgSend as *const c_void;
-                let send0: MsgSend0 = std::mem::transmute(msg_send);
-                let send_cstr: MsgSend1Ptr = std::mem::transmute(msg_send);
-                let send_begin: MsgSendU64Ptr = std::mem::transmute(msg_send);
-
-                let sel_process_info = macos_objc::sel_registerName(c"processInfo".as_ptr());
-                let sel_str = macos_objc::sel_registerName(c"stringWithUTF8String:".as_ptr());
-                let sel_begin = macos_objc::sel_registerName(c"beginActivityWithOptions:reason:".as_ptr());
-                let sel_retain = macos_objc::sel_registerName(c"retain".as_ptr());
-
-                process_info = send0(ns_process_info_cls, sel_process_info);
-                let reason = send_cstr(
-                    ns_string_cls,
-                    sel_str,
-                    c"Kid Icarus: Uprising Recompiled emulation".as_ptr(),
-                );
-                if !process_info.is_null() && !reason.is_null() {
-                    // NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
-                    const ACTIVITY_OPTIONS: u64 = 0x0000_00FF_00FF_FFFF;
-                    let tok = send_begin(process_info, sel_begin, ACTIVITY_OPTIONS, reason);
-                    if !tok.is_null() {
-                        activity = send0(tok, sel_retain);
-                    }
-                }
-            }
-            macos_objc::objc_autoreleasePoolPop(pool);
-            Self { process_info, activity }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for MacOsPerfGuard {
-    fn drop(&mut self) {
-        use std::ffi::c_void;
-
-        type MsgSendVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
-        type MsgSendVoidPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
-
-        if self.process_info.is_null() || self.activity.is_null() {
-            return;
-        }
-        // SAFETY: Matches the retained activity token returned by `beginActivityWithOptions:reason:`.
-        unsafe {
-            let pool = macos_objc::objc_autoreleasePoolPush();
-            let msg_send = macos_objc::objc_msgSend as *const c_void;
-            let send_end: MsgSendVoidPtr = std::mem::transmute(msg_send);
-            let send_release: MsgSendVoid = std::mem::transmute(msg_send);
-            let sel_end = macos_objc::sel_registerName(c"endActivity:".as_ptr());
-            let sel_release = macos_objc::sel_registerName(c"release".as_ptr());
-            send_end(self.process_info, sel_end, self.activity);
-            send_release(self.activity, sel_release);
-            macos_objc::objc_autoreleasePoolPop(pool);
+        // NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+        const ACTIVITY_OPTIONS: u64 = 0x0000_00FF_00FF_FFFF;
+        Self {
+            _activity: macos_objc::ActivityGuard::acquire(
+                ACTIVITY_OPTIONS,
+                c"Kid Icarus: Uprising Recompiled emulation",
+            ),
         }
     }
 }
@@ -419,11 +437,23 @@ fn run_with_mode(linked: Option<Linked>, kiu_mode: bool, window_icon: Option<&'s
         }
     }
     app.audio = if app.options.mute {
+        log::info!("audio: disabled by --mute CLI flag");
         None
     } else {
-        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE).inspect_err(|error| log::warn!("no sound, {error}")).ok()
+        audio::Audio::open(zakuro_core::AUDIO_SAMPLE_RATE)
+            .inspect_err(|error| log::warn!("no sound, {error}"))
+            .ok()
     };
     app.apply_volume();
+    if let Some(audio) = &app.audio {
+        log::info!(
+            "audio: opened at {} Hz (mute={}, volume={:.0}%, voice={:.0}%)",
+            audio.output_rate(),
+            app.settings.mute,
+            app.settings.volume * 100.0,
+            app.settings.voice_volume * 100.0,
+        );
+    }
 
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "android"))), allow(unused_mut))]
     let mut builder = EventLoop::builder();
@@ -516,7 +546,7 @@ fn init_app(
             settings.scale = 3;
         }
         if !preconfigured_keys.contains("frame_interpolation") {
-            settings.frame_interpolation = false;
+            settings.frame_interpolation = !cfg!(target_os = "android");
         }
         if !preconfigured_keys.contains("show_controls") {
             settings.show_controls = false;
@@ -648,6 +678,7 @@ fn init_app(
         },
         storage: storage_paths,
         defer_first_run_writes,
+        preconfigured_keys,
         log_file_opened,
         storage_migration: None,
         storage_size_rx: None,
@@ -726,6 +757,7 @@ fn init_app(
         lan_browser: None,
         dlp_guest: None,
         presence: discord::Presence::new(),
+        screen_awake: screen_awake::ScreenAwake::new(if kiu_mode { KIU_WINDOW_TITLE } else { "Zakuro" }),
         dlp_own: None,
         wireless_reboot: None,
         maximized_before_full_screen: false,
@@ -2287,6 +2319,8 @@ struct App {
     dlp_guest: Option<zakuro_core::download_play::Guest>,
     /// what the game is doing, on the player's Discord profile.
     presence: discord::Presence,
+    /// keeps the display awake while focused with recent gamepad activity.
+    screen_awake: screen_awake::ScreenAwake,
     /// the player's own copy of the child joined for, played in place of
     /// one sent.
     dlp_own: Option<PathBuf>,
@@ -2315,6 +2349,10 @@ struct App {
     modifiers: ModifiersState,
     /// true on first launch before hardware-aware KIU quality defaults have been selected.
     fresh_kiu_defaults: bool,
+    /// Top-level keys present in `settings.toml` before startup (captured before
+    /// `console_id` or first-run writes touch disk) so hardware auto-defaults never
+    /// mistake our own initial `settings.save()` for user-preconfigured values.
+    preconfigured_keys: std::collections::HashSet<String>,
     /// Optional embedded icon image bytes (JPG/PNG/ICO) for the desktop window.
     window_icon: Option<&'static [u8]>,
     /// Active (non-blocking) or deferred native OS file/folder dialog.
@@ -2426,6 +2464,24 @@ fn snap_anisotropy(limit: u32) -> u32 {
     1
 }
 
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Returns whether Native 60 FPS should default on for this hardware profile:
+/// enabled on NVIDIA GPUs across all platforms and on macOS (non-software).
+fn default_native_60fps_for_gpu(profile: &zakuro_gpu::GpuProfile, is_macos: bool) -> bool {
+    if profile.tier == zakuro_gpu::GpuTier::Software {
+        return false;
+    }
+    let lower = profile.name.to_ascii_lowercase();
+    let is_nvidia = profile.vendor_id == NVIDIA_VENDOR_ID
+        || lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("rtx")
+        || lower.contains("gtx");
+    is_nvidia || is_macos
+}
+
 /// Selects safe, hardware-appropriate first-launch KIU quality defaults from the active
 /// GPU profile, physical monitor height, and logical monitor height.
 fn apply_hardware_kiu_defaults(
@@ -2434,6 +2490,22 @@ fn apply_hardware_kiu_defaults(
     monitor_height_px: Option<u32>,
     monitor_logical_height: Option<u32>,
 ) {
+    apply_hardware_kiu_defaults_for_platform(
+        settings,
+        profile,
+        monitor_height_px,
+        monitor_logical_height,
+        cfg!(target_os = "macos"),
+    );
+}
+
+fn apply_hardware_kiu_defaults_for_platform(
+    settings: &mut Settings,
+    profile: &zakuro_gpu::GpuProfile,
+    monitor_height_px: Option<u32>,
+    monitor_logical_height: Option<u32>,
+    is_macos: bool,
+) {
     let display_scale = monitor_height_px.map(|h| h.div_ceil(240).clamp(2, 9)).unwrap_or(4);
     let window_scale = monitor_logical_height
         .map(|h| ((h * 3) / 4 / 240).clamp(3, 6))
@@ -2441,6 +2513,7 @@ fn apply_hardware_kiu_defaults(
     settings.layout = Screens::Auto;
     settings.scale = window_scale;
     settings.show_controls = false;
+    settings.native_60fps = default_native_60fps_for_gpu(profile, is_macos);
     let lower = profile.name.to_ascii_lowercase();
     let is_mobile_gpu = cfg!(target_os = "android")
         || lower.contains("adreno")
@@ -2448,8 +2521,23 @@ fn apply_hardware_kiu_defaults(
         || lower.contains("xclipse")
         || lower.contains("powervr");
     if is_mobile_gpu {
-        settings.resolution = 2;
-        settings.anisotropy = snap_anisotropy(profile.max_anisotropy.min(4));
+        // Entry-level / 2-core mobile GPUs (e.g. Mali-G57 MC2, Mali-G52, PowerVR, Adreno 61x)
+        // or devices forced onto Vulkan's compatibility fallback path saturate fillrate at
+        // 2x + 4x AF; start them at native 1x + 1x AF so battles stay smooth out of the box.
+        let low_tier_mobile = profile.compat.using_compat_fallback
+            || profile.compat.using_descriptor_pool_fallback
+            || lower.contains("mali-g5")
+            || lower.contains("mali-g3")
+            || lower.contains("mali-t")
+            || lower.contains("powervr")
+            || lower.contains("adreno (tm) 61")
+            || lower.contains("adreno 61");
+        settings.resolution = if low_tier_mobile { 1 } else { 2 };
+        settings.anisotropy = if low_tier_mobile {
+            1
+        } else {
+            snap_anisotropy(profile.max_anisotropy.min(4))
+        };
         settings.frame_interpolation = false;
         return;
     }
@@ -3100,6 +3188,7 @@ fn cycle_land_camera_zoom(current: f32) -> f32 {
 impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         log::info!("android lifecycle: suspended — tearing down Vulkan surface and pausing audio");
+        android_bridge::adpf_close();
         self.surface_suspended = true;
         if self.android_ime_open {
             self.android_ime_open = false;
@@ -3318,10 +3407,11 @@ impl ApplicationHandler for App {
                 );
                 if self.fresh_kiu_defaults {
                     self.fresh_kiu_defaults = false;
-                    let preconfigured = settings::existing_top_level_keys();
+                    let preconfigured = &self.preconfigured_keys;
                     let saved_resolution = self.settings.resolution;
                     let saved_anisotropy = self.settings.anisotropy;
                     let saved_scale = self.settings.scale;
+                    let saved_native_60fps = self.settings.native_60fps;
                     let saved_interp = self.settings.frame_interpolation;
                     let saved_top_shape = self.settings.top_shape;
                     let monitor = window.current_monitor().or_else(|| window.primary_monitor());
@@ -3361,6 +3451,9 @@ impl ApplicationHandler for App {
                     if preconfigured.contains("scale") {
                         self.settings.scale = saved_scale;
                     }
+                    if preconfigured.contains("native_60fps") {
+                        self.settings.native_60fps = saved_native_60fps;
+                    }
                     if preconfigured.contains("frame_interpolation") {
                         self.settings.frame_interpolation = saved_interp;
                     }
@@ -3378,15 +3471,17 @@ impl ApplicationHandler for App {
                         }
                     }
                     log::info!(
-                        "first-launch KIU defaults for {} ({:?}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, 60fps interp={}",
+                        "first-launch KIU defaults for {} ({:?}, vendor=0x{:04x}, {} MiB VRAM, monitor {}): {}x ({}p), window {}x, {}x AF, native_60fps={}, 60fps interp={}",
                         profile.name,
                         profile.tier,
+                        profile.vendor_id,
                         profile.device_local_mb,
                         monitor_height.map_or_else(|| "unknown".to_owned(), |h| format!("{h}p")),
                         self.settings.resolution,
                         self.settings.resolution * 240,
                         self.settings.scale,
                         self.settings.anisotropy,
+                        self.settings.native_60fps,
                         self.settings.frame_interpolation,
                     );
                 }
@@ -3562,6 +3657,7 @@ impl ApplicationHandler for App {
                 self.pad_nav.reset_repeaters();
                 self.sprint.reset();
                 self.gamepads.discard_gyro_delta();
+                self.screen_awake.on_focus_lost();
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
@@ -5549,7 +5645,7 @@ impl App {
             #[cfg(not(target_os = "horizon"))]
             self.ensure_achievement_portraits_for_rom(path);
         }
-        if game.is_kiu && game.system.gpu.interpolates() {
+        if game.is_kiu && game.system.gpu.interpolating() {
             // Keep frame interpolation off in KIU menus; emulate() enables it automatically
             // during active TopOnly battles so 16:9 merged hubs never flicker.
             game.system.set_interpolation(false);
@@ -5559,7 +5655,7 @@ impl App {
                 self.settings.fps_limit,
                 false,
             );
-            if game.system.gpu.interpolates() != want_interp {
+            if game.system.gpu.interpolating() != want_interp {
                 game.system.set_interpolation(want_interp);
             }
             game.system.set_interpolation_replay(want_interp && self.settings.fps_limit.is_high_fps());
@@ -6036,11 +6132,13 @@ impl App {
                         return;
                     }
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F9 if no_mods && !keyboard_open => {
                     self.settings.layout = self.settings.layout.next();
                     self.settings.save();
                     self.apply_layout();
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F10 if no_mods && !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();
@@ -6155,12 +6253,14 @@ impl App {
         if !self.focused {
             self.gamepads.discard_gyro_delta();
             self.pad_nav.reset_repeaters();
+            self.screen_awake.on_focus_lost();
             return;
         }
 
         // While rebinding a controller button, pause PadNavigator completely so
         // the next button press binds cleanly to the selected slot.
         if self.menus.rebinding_pad.is_some() {
+            self.screen_awake.update(true, !pressed.is_empty());
             self.pad_nav.reset_repeaters();
             if let Some(button) = pressed.into_iter().next() {
                 if let Some(index) = self.menus.rebinding_pad.take() {
@@ -6193,7 +6293,9 @@ impl App {
         let (ls_x, ls_y) = self.gamepads.left_stick(self.settings.pad_deadzone);
         let (rs_x, rs_y) = self.gamepads.right_stick(self.settings.pad_deadzone);
         let stick_active = ls_x.abs() > 0.25 || ls_y.abs() > 0.25 || rs_x.abs() > 0.25 || rs_y.abs() > 0.25;
-        if !pressed.is_empty() || up || down || left || right || stick_active {
+        let pad_active = !pressed.is_empty() || up || down || left || right || stick_active;
+        self.screen_awake.update(true, pad_active);
+        if pad_active {
             self.gamepad_hid_cursor = true;
             self.last_prompt_gamepad = true;
         }
@@ -7549,14 +7651,14 @@ impl App {
             let effective_interp = interp && !mp_throttled;
             let effective_replay = effective_interp && self.settings.fps_limit.is_high_fps();
             if !game.is_kiu {
-                if game.system.gpu.interpolates() != effective_interp {
+                if game.system.gpu.interpolating() != effective_interp {
                     let on = game.system.set_interpolation(effective_interp);
                     log::info!("frame interpolation {}", if on { "on" } else { "off" });
                 }
                 game.system.set_interpolation_replay(effective_replay);
-            } else if !effective_interp && game.system.gpu.interpolates() {
+            } else if !effective_interp && game.system.gpu.interpolating() {
                 game.system.set_interpolation(false);
-            } else if game.system.gpu.interpolates() {
+            } else if game.system.gpu.interpolating() {
                 game.system.set_interpolation_replay(effective_replay);
             }
             // games read the 3D slider every frame
@@ -7782,6 +7884,18 @@ impl App {
             self.scale = scale;
             self.layout = self.settings.layout;
             self.top_shape = self.settings.top_shape;
+            if let Some(game) = &self.game {
+                if game.is_kiu {
+                    let bypass_merged = self.layout != Screens::Auto
+                        || sec_active.is_some()
+                        || game.kiu.bottom.menu_override;
+                    game.system
+                        .gpu
+                        .flags()
+                        .menu_override
+                        .store(bypass_merged, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let screens = self.screens();
             if let Some(backend) = &mut self.backend {
                 backend.set_layout(screens);
@@ -9109,7 +9223,7 @@ impl App {
             // with 60 Hz frame interpolation active, allow one FRAME_TIME of
             // odd/even pair slack so FIFO VSync does not drop every t = 0.5 frame.
             let interpolating = self.settings.frame_interpolation
-                && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolates());
+                && self.game.as_ref().is_some_and(|g| g.system.gpu.interpolating());
             let showing_between = self.game.as_ref().is_some_and(|g| g.system.shows_between());
             let unshown = if fast {
                 // nothing to wait for
@@ -9312,7 +9426,7 @@ impl App {
                     let currently_interpolating = self
                         .game
                         .as_ref()
-                        .is_some_and(|g| g.system.gpu.interpolates());
+                        .is_some_and(|g| g.system.gpu.interpolating());
                     let was_throttled = self.interp_load_guard.is_throttled(now);
                     if let Some(secs) = self.interp_load_guard.record_sample(
                         now,
@@ -9326,7 +9440,7 @@ impl App {
                             emu_fps.unwrap_or(0.0)
                         );
                         if let Some(game) = &mut self.game {
-                            if game.system.gpu.interpolates() {
+                            if game.system.gpu.interpolating() {
                                 game.system.set_interpolation(false);
                                 game.system.set_interpolation_replay(false);
                             }
@@ -9391,6 +9505,14 @@ impl App {
                 } else {
                     if game.is_kiu {
                         game.system.set_together_state(false, false, 0, false);
+                        // Non-Auto screen layouts (TopOnly, LargeTop, SideBySide, Stacked, BottomOnly)
+                        // and physical dual-screen mode do not run merged 16:9 hub presenters, so
+                        // bypass KIU merged-menu vertex warps and chroma-key canvas rewrites.
+                        game.system
+                            .gpu
+                            .flags()
+                            .menu_override
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         let htp = kiu_common::read_guest_how_to_play(&mut game.system.memory);
                         game.kiu.how_to_play = htp;
                         if htp.is_none() {
@@ -9528,6 +9650,19 @@ impl App {
                         game.kiu_save_tracker
                             .handle_event(event, game.frame, &game.recomp_ach)
                     {
+                        if let Some((chapter, intensity)) = update.cleared_chapter {
+                            let coins = zakuro_core::services::fs::play_coins_for_intensity(intensity);
+                            if let Some((old_coins, new_coins)) =
+                                zakuro_core::services::fs::award_play_coins(
+                                    &game.system.services.fs.user_dir,
+                                    coins,
+                                )
+                            {
+                                log::info!(
+                                    "kiu: awarded +{coins} Play Coin(s) for clearing Chapter {chapter} at Intensity {intensity:.1} ({old_coins} -> {new_coins})"
+                                );
+                            }
+                        }
                         self.menus
                             .achievements
                             .store
@@ -9567,7 +9702,7 @@ impl App {
             }
             if kiu_pre.is_none() {
                 let in_play = game.out_of_play <= IN_PLAY_QUIET;
-                game.system.gpu.set_in_play(in_play);
+                game.system.gpu.set_in_play_atomic(in_play);
                 // the automatic layout shows the bottom screen over the top one in
                 // menus, where the game is played on it
                 if in_play != was_in_play && self.layout == Screens::Auto {
@@ -10045,13 +10180,19 @@ impl App {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 kiu_common::set_movie_active(y2r_movie);
                 if let Some(backend) = &mut self.backend {
+                    static FMV_UPSCALE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let fmv_allowed = *FMV_UPSCALE_ENABLED.get_or_init(|| {
+                        std::env::var("ZAKURO_FMV_UPSCALE")
+                            .ok()
+                            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+                    });
                     let res_scale = self
                         .options
                         .resolution
                         .unwrap_or(self.settings.resolution)
                         .clamp(1, zakuro_gpu::MAX_SCALE);
                     let fmv_active = y2r_movie || guest_movie || title_sizzle || game.kiu.how_to_play.is_some();
-                    let fmv_scale = if fmv_active && res_scale > 1 {
+                    let fmv_scale = if fmv_allowed && fmv_active && res_scale > 1 {
                         res_scale.min(6) as u8
                     } else {
                         0
@@ -10071,7 +10212,12 @@ impl App {
             let interpreted = |system: &System| system.interpreted_instructions + system.recompiled.as_ref().map_or(0, |library| library.fallbacks());
             let before = interpreted(&game.system);
             let faults = warm::page_faults();
-            zakuro_gpu::stats::set_timing_enabled(self.settings.show_fps);
+            let barrier_before: u64 = zakuro_gpu::stats::BARRIER_NS
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            let detailed_timers = self.settings.show_fps;
+            zakuro_gpu::stats::set_timing_enabled(detailed_timers);
             let started = Instant::now();
             let outcome = game.system.run_frame();
             if is_kiu {
@@ -10096,33 +10242,67 @@ impl App {
             // around it says what the game was doing
             let took = started.elapsed();
             let gpu = zakuro_gpu::stats::take();
+            let barrier_after: u64 = zakuro_gpu::stats::BARRIER_NS
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .sum();
+            let barrier_ms = barrier_after.saturating_sub(barrier_before) as f64 / 1e6;
             // and the whole time since the last frame, showing it included, which
             // catches a stall outside the emulation too; a pause or the menu is no hitch
             let since = self.last_emulated.replace(started).map(|last| started - last).unwrap_or_default();
             let menu = self.paused || self.menus.menu_open;
-            if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
-                log::warn!(
-                    "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
-                     {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms; \
-                     recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, sound {:.0} ms, \
-                     {} syncs with the GPU in {:.0} ms, {} pages brought in",
-                    game.frame,
-                    took.as_secs_f64() * 1000.0,
-                    since.as_secs_f64() * 1000.0,
-                    interpreted(&game.system) - before,
-                    gpu.draws,
-                    gpu.drawing,
-                    gpu.shading,
-                    gpu.textures,
-                    gpu.waiting,
-                    gpu.recompiled,
-                    gpu.services,
-                    gpu.frame_end,
-                    gpu.audio,
-                    gpu.syncs,
-                    gpu.sync,
-                    warm::page_faults() - faults
+            if !menu {
+                let target_ns = if self.settings.fps_limit == settings::FpsLimit::Fps30 {
+                    33_333_333
+                } else {
+                    16_666_667
+                };
+                android_bridge::adpf_report_frame(
+                    game.system.gpu.worker_tid(),
+                    took.as_nanos().min(i64::MAX as u128) as i64,
+                    target_ns,
                 );
+            }
+            if !menu && (took.as_millis() >= 50 || since.as_millis() >= 100) {
+                if detailed_timers {
+                    log::warn!(
+                        "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
+                         {} draws in {:.0} ms: vertices {:.0} ms, textures {:.0} ms, waiting for the GPU {:.0} ms; \
+                         gpu thread wait {:.0} ms, recompiled code {:.0} ms, services {:.0} ms, frame end {:.0} ms, \
+                         sound {:.0} ms, {} syncs with the GPU in {:.0} ms, {} pages brought in",
+                        game.frame,
+                        took.as_secs_f64() * 1000.0,
+                        since.as_secs_f64() * 1000.0,
+                        interpreted(&game.system) - before,
+                        gpu.draws,
+                        gpu.drawing,
+                        gpu.shading,
+                        gpu.textures,
+                        gpu.waiting,
+                        barrier_ms,
+                        gpu.recompiled,
+                        gpu.services,
+                        gpu.frame_end,
+                        gpu.audio,
+                        gpu.syncs,
+                        gpu.sync,
+                        warm::page_faults() - faults
+                    );
+                } else {
+                    log::warn!(
+                        "hitch: frame {} took {:.0} ms, {:.0} ms since the last, {} instructions interpreted, \
+                         {} draws (enable Show FPS for per-phase breakdown), gpu thread wait {:.0} ms, \
+                         recompiled code {:.0} ms, {} pages brought in",
+                        game.frame,
+                        took.as_secs_f64() * 1000.0,
+                        since.as_secs_f64() * 1000.0,
+                        interpreted(&game.system) - before,
+                        gpu.draws,
+                        barrier_ms,
+                        gpu.recompiled,
+                        warm::page_faults() - faults
+                    );
+                }
             }
             if let Some(pre) = kiu_pre {
                 let cur_screens = if self.layout == Screens::Auto {
@@ -10246,7 +10426,7 @@ impl App {
                             game.kiu.together_sub,
                             kiu_common::TOGETHER_SUB_PRACTICE | kiu_common::TOGETHER_SUB_MATCH_HUD
                         )));
-                if game.system.gpu.interpolates() != effective_smooth {
+                if game.system.gpu.interpolating() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
@@ -10260,7 +10440,7 @@ impl App {
                     now_native_60,
                 ) && !mp_throttled
                     && game.out_of_play <= IN_PLAY_QUIET;
-                if game.system.gpu.interpolates() != effective_smooth {
+                if game.system.gpu.interpolating() != effective_smooth {
                     game.system.set_interpolation(effective_smooth);
                 }
                 game.system.set_interpolation_replay(effective_smooth && self.settings.fps_limit.is_high_fps());
@@ -12343,93 +12523,107 @@ mod tests {
     fn hardware_kiu_defaults_scale_by_gpu_tier_and_display() {
         use zakuro_gpu::{GpuProfile, GpuTier, VulkanCompatInfo};
         let compat = VulkanCompatInfo::default();
+        const NVIDIA: u32 = 0x10DE;
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const APPLE: u32 = 0x106B;
+        const ARM: u32 = 0x13B5;
 
-        // High-VRAM discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, 60fps interp, 6x window.
+        // High-VRAM NVIDIA discrete GPU on 4K monitor -> capped at 6x (1440p) auto-default, 16x AF, native 60 FPS + interp, 6x window.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(2160),
             Some(2160),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 6, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 6, 16, true, true));
 
-        // High-VRAM discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, 60fps interp.
+        // High-VRAM NVIDIA discrete GPU on 1440p monitor -> 6x (1440p), 4x window, 16x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 4, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 4, 16, true, true));
 
-        // High-VRAM discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, 60fps interp.
+        // High-VRAM AMD discrete GPU on 1080p monitor -> 5x (1200p), 3x window, 16x AF, interp on, native 60 FPS off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 8192, max_anisotropy: 16, name: "RTX".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: AMD, device_local_mb: 8192, max_anisotropy: 16, name: "AMD Radeon RX 7800 XT".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (5, 3, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (5, 3, 16, false, true));
 
-        // Entry-level 2 GiB discrete GPU on 1440p monitor -> capped at 4x, 8x AF.
+        // Entry-level 2 GiB NVIDIA discrete GPU on 1440p monitor -> capped at 4x, 8x AF, native 60 FPS + interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Discrete, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Discrete, vendor_id: NVIDIA, device_local_mb: 2048, max_anisotropy: 16, name: "GT 1030".into(), compat: compat.clone() },
             Some(1440),
             Some(1440),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (4, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (4, 8, true, true));
 
-        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on Retina display -> 6x, 16x AF, 60fps interp.
+        // Apple Silicon M-series Pro/Max/Ultra unified memory (>=8 GiB integrated) on macOS Retina -> 6x, 16x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M2 Pro".into(), compat: compat.clone() },
             Some(1800),
             Some(900),
+            true,
         );
-        assert_eq!((s.resolution, s.scale, s.anisotropy, s.frame_interpolation), (6, 3, 16, true));
+        assert_eq!((s.resolution, s.scale, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 3, 16, true, true));
 
-        // Base Apple M1-M4 (7-10 GPU cores / fanless laptops over MoltenVK) -> 3x (720p), 8x AF, 60fps interp.
+        // Base Apple M1-M4 on macOS -> 3x (720p), 8x AF, native 60 FPS + interp.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 8192, max_anisotropy: 16, name: "Apple M1".into(), compat: compat.clone() },
             Some(1600),
             Some(800),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M3".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M3".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M4".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 16384, max_anisotropy: 16, name: "Apple M4".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, true, true));
 
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 24576, max_anisotropy: 16, name: "Apple M4 Pro".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: APPLE, device_local_mb: 24576, max_anisotropy: 16, name: "Apple M4 Pro".into(), compat: compat.clone() },
             Some(1964),
             Some(982),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (6, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (6, 16, true, true));
 
         assert_eq!(macos_qos_for_role("gpu"), MACOS_QOS_USER_INTERACTIVE);
         assert_eq!(macos_qos_for_role("shader"), MACOS_QOS_USER_INTERACTIVE);
@@ -12437,55 +12631,87 @@ mod tests {
         assert_eq!(macos_qos_for_role("compiler"), MACOS_QOS_USER_INITIATED);
 
         // High-RAM Windows laptop with older generic Radeon Vega iGPU exposing >=8 GiB WDDM memory
-        // must stay at 3x (720p) + 8x AF instead of getting pushed to 5x-6x + 16x AF.
+        // must stay at 3x (720p) + 8x AF, native 60 FPS off, interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 15360, max_anisotropy: 16, name: "AMD Radeon(TM) Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, false, true));
 
-        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF.
+        // Modern RDNA3 iGPU (780M) with >=8 GiB unified memory scales to 5x on 1080p, 16x AF, native 60 FPS off, interp on.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 16384, max_anisotropy: 16, name: "AMD Radeon 780M Graphics".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (5, 16, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (5, 16, false, true));
 
-        // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on.
+        // Integrated GPU (e.g. Steam Deck 800p / Ryzen iGPU) -> 3x (720p), 8x AF, interp on, native 60 FPS off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: AMD, device_local_mb: 1024, max_anisotropy: 16, name: "RADV VANGOGH".into(), compat: compat.clone() },
             Some(800),
             Some(800),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 8, true));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 8, false, true));
 
-        // Low-VRAM integrated GPU (<512 MiB) -> 3x, interp off.
+        // Low-VRAM integrated GPU (<512 MiB) -> 3x, native 60 FPS off, interp off.
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Integrated, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into(), compat: compat.clone() },
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: INTEL, device_local_mb: 256, max_anisotropy: 4, name: "Intel UHD".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            false,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (3, 4, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (3, 4, false, false));
 
-        // Software / OpenGL fallback -> conservative 2x (480p), 1x AF, interp off.
+        // Software / OpenGL fallback -> conservative 2x (480p), 1x AF, native 60 FPS off, interp off (even on macOS).
         let mut s = Settings::default();
-        apply_hardware_kiu_defaults(
+        apply_hardware_kiu_defaults_for_platform(
             &mut s,
-            &GpuProfile { tier: GpuTier::Software, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat },
+            &GpuProfile { tier: GpuTier::Software, vendor_id: 0, device_local_mb: 0, max_anisotropy: 1, name: "llvmpipe".into(), compat: compat.clone() },
             Some(1080),
             Some(1080),
+            true,
         );
-        assert_eq!((s.resolution, s.anisotropy, s.frame_interpolation), (2, 1, false));
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (2, 1, false, false));
+
+        // High-tier mobile GPU (Mali-G715, native Vulkan 1.3) -> 2x (480p), 4x AF, native 60 FPS off, interp off.
+        let mut s = Settings::default();
+        apply_hardware_kiu_defaults_for_platform(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: ARM, device_local_mb: 7258, max_anisotropy: 16, name: "Mali-G715".into(), compat: compat.clone() },
+            Some(2400),
+            Some(2400),
+            false,
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (2, 4, false, false));
+
+        // Low-tier / compatibility-fallback mobile GPU (Mali-G57 MC2) -> 1x (240p), 1x AF, native 60 FPS off, interp off.
+        let mut s = Settings::default();
+        let fallback_compat = zakuro_gpu::VulkanCompatInfo {
+            using_compat_fallback: true,
+            using_descriptor_pool_fallback: true,
+            ..compat
+        };
+        apply_hardware_kiu_defaults_for_platform(
+            &mut s,
+            &GpuProfile { tier: GpuTier::Integrated, vendor_id: ARM, device_local_mb: 7622, max_anisotropy: 16, name: "Mali-G57 MC2".into(), compat: fallback_compat },
+            Some(2388),
+            Some(2388),
+            false,
+        );
+        assert_eq!((s.resolution, s.anisotropy, s.native_60fps, s.frame_interpolation), (1, 1, false, false));
     }
 
     #[test]

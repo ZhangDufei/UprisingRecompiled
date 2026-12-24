@@ -1029,6 +1029,7 @@ impl VulkanPresenter {
             .into_owned();
         super::GpuProfile {
             tier,
+            vendor_id: props.vendor_id,
             device_local_mb: device_local_bytes / (1024 * 1024),
             max_anisotropy,
             name,

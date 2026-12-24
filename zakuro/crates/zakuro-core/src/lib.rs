@@ -1072,7 +1072,7 @@ impl System {
     /// a refresh each. a title at the full rate, or slower, shows its own
     /// at once, and draws nothing in between.
     fn pace(&mut self) {
-        let replay = self.gpu.interpolation_replay();
+        let replay = self.gpu.interpolation_replay_enabled();
         let pacing = &mut self.pacing;
         pacing.refreshes += 1;
         pacing.between = false;
@@ -1148,16 +1148,23 @@ impl System {
     pub fn set_interpolation(&mut self, on: bool) -> bool {
         self.pacing = Pacing::default();
         let on = self.gpu.set_interpolation(on);
-        self.gpu.set_interpolating(self.gpu.interpolates());
+        let active = self.gpu.interpolates();
+        self.gpu.set_interpolating(active);
+        if !active {
+            self.gpu.set_interpolation_replay_cached(false);
+        }
         on
     }
 
     /// enables or disables arbitrary-t (> 60 FPS) twin replay interpolation.
     pub fn set_interpolation_replay(&mut self, on: bool) {
-        if self.gpu.interpolation_replay() != (on && self.gpu.interpolates()) {
+        let want = on && self.gpu.interpolating();
+        if self.gpu.interpolation_replay_enabled() != want {
             self.pacing.replay_ready = false;
             self.pacing.replay_showing = false;
             self.gpu.set_interpolation_replay(on);
+            let active = self.gpu.interpolation_replay();
+            self.gpu.set_interpolation_replay_cached(active);
         }
     }
 

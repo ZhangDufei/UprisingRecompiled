@@ -39,7 +39,7 @@ pub use releases::{identify_release, KnownRelease, ReleaseMatch, KIU_KNOWN_RELEA
 pub use rom::{validate_kiu_rom, validate_kiu_usa_rom, RomNotice};
 
 /// Release tagline displayed beside the version stamp on the Title Screen and in Settings.
-pub const VERSION_TAGLINE: &str = "Lightweight";
+pub const VERSION_TAGLINE: &str = "Tirelessness";
 
 /// Logical top-screen width at 240p for `4:3` CRT (`320.0`).
 pub const CLASSIC_4X3_WIDTH: f32 = 240.0 * CLASSIC_4X3_ASPECT;

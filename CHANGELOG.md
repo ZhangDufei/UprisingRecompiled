@@ -2,6 +2,45 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.4.3] - 2026-12-22 — Tirelessness
+
+### Added
+- **Play Coins Awarded on Chapter Clear (PC + Android):**
+  - Clearing a Solo chapter now awards **Play Coins** equal to the chapter's intensity rounded up (`+0` to `+10` per clear, capped at the 3DS maximum of `300`) and persists them directly to `gamecoin.dat`, letting you earn coins naturally for the **Idol Toss** egg machine.
+- **Keep Display Awake on Controller Input (PC, co-authored with @allie-hawthorne):**
+  - Prevents the OS display sleep timer / screensaver from triggering while the window is focused and a gamepad has been active within the last 10 minutes across Windows (`SetThreadExecutionState`), macOS (`NSProcessInfo` `NSActivityIdleDisplaySleepDisabled`), and Linux (D-Bus `ScreenSaver` / `PowerManagement.Inhibit`), releasing immediately on focus loss or idle timeout.
+- **Startup Audio Diagnostics (PC + Android):**
+  - Logs the opened host audio sample rate, mute state, and master/voice volume levels at startup (or `--mute` CLI override) to make troubleshooting silent launches immediate.
+
+### Changed
+- **Smarter First-Launch Frame Rate & Interpolation Defaults (PC + Android):**
+  - Enabled **Frame Interpolation** by default on desktop platforms (remains off by default on Android).
+  - Enabled **Native 60 FPS** by default on first launch for **NVIDIA GPUs** (all platforms) and **macOS**, while keeping it opt-in on other GPUs.
+- **Disabled `F9` / `F10` Layout Hotkeys in Release Builds (PC):**
+  - Disabled the debug `F9` / `F10` screen-layout toggle hotkeys (and hid their UI hints) in release builds so players cannot accidentally switch screen layouts mid-game.
+- **RecompLauncher Discord Status & Documentation (#100, thanks @Xarishark):**
+  - Marked `"handles_discord_presence": true` in `recomplauncher.json` so launchers defer Discord Rich Presence directly to the game, and updated README architecture/multiplayer diagrams and Japanese ROM documentation.
+
+### Performance
+- **macOS MoltenVK Shader Compilation Hitch Fix (macOS):**
+  - Disabled synchronous `FAIL_ON_PIPELINE_COMPILE_REQUIRED` pipeline cache lookups on MoltenVK (which still compiled Metal PSOs synchronously on the draw thread for 35–95 ms per lighting specialization instead of using the background compiler pool), added a slow-hit circuit breaker for non-library Vulkan drivers, and capped macOS background compiler threads (`2–3`) to avoid saturating Apple Silicon P-cores during CPU vertex shading.
+- **Android Game Mode, ADPF & Per-Frame GPU Overhead Reduction (Android + PC):**
+  - Integrated Android **Game Mode** and **ADPF** (Performance Hint Manager), tuned low-tier mobile defaults, and removed redundant per-frame `GpuCell` barriers.
+
+### Fixed
+- **Chapter 18 Magnus Camera & Z-Targeting (#97) and Chapter 25 Great Sacred Treasure / Hades Fixes (#99, PC + Android + NX):**
+  - Fixed Chapter 18 (Magnus) camera aiming and Z-targeting lock-on regressions (#97).
+  - Fixed Chapter 25 Great Sacred Treasure **Manual Barrel Roll** not triggering reliably (#99), and fixed Chapter 25 **Continue** Hades boss spawns when running at Native 60 FPS.
+- **Intel Arc (Xe2) Vulkan `VK_ERROR_DEVICE_LOST` Crash & GPU Compatibility (PC + Android):**
+  - Flattened the runtime FMV upscaler fragment shader (`present_fmv.frag`) to eliminate nested `inout` function-call spills that caused `VK_ERROR_DEVICE_LOST` during intro/FMV playback on Intel Arc (Xe2 / B-series) GPUs, and added a `ZAKURO_FMV_UPSCALE=0` override.
+  - Gated `VK_IMAGE_USAGE_SAMPLED_BIT` on depth surfaces behind `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT` checks and added a portable Vulkan `depthClamp` fallback for drivers without hardware depth clamping.
+  - Scoped Windows default async Vulkan presentation (`zakuro-present`) to NVIDIA GPUs (opt-in via `ZAKURO_ASYNC_PRESENT=1` on AMD/Intel).
+- **First-Launch Hardware Auto-Defaults Preserved on Fresh Installs (PC + Android):**
+  - Fixed fresh `--data` / RecompLauncher / Quiver / Android launches clobbering GPU-tuned defaults (`resolution`, `anisotropy`, `scale`, `native_60fps`, `frame_interpolation`) when initial `console_id` generation saved `settings.toml` before hardware detection ran.
+- **Frontend Menu GPU Sync & Manual/Dual-Screen Hub Layouts (PC + Android + NX):**
+  - Restored Frame-N frontend menu GPU sync to eliminate single-frame glitches in frontend menus.
+  - Set `menu_override` properly for manual and dual-screen layouts so merged single-screen hub warps are bypassed cleanly.
+
 ## [0.4.2] - 2026-12-17 — Lightweight
 
 ### Added

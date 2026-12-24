@@ -582,12 +582,14 @@ fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
 }
 
 /// Output of processing a single [`SaveFsEvent`]: the parsed snapshot (for live
-/// read-only progress display) and any newly-triggered live achievement events
-/// (always empty on `ReadSlot` and on unseeded first commits).
+/// read-only progress display), any newly-triggered live achievement events
+/// (always empty on `ReadSlot` and on unseeded first commits), and an optional
+/// `(chapter_1_based, ending_intensity)` when this commit cleared a Solo chapter.
 #[derive(Debug, Clone)]
 pub struct TrackerUpdate {
     pub snapshot: KiuSaveSnapshot,
     pub unlocked_events: Vec<String>,
+    pub cleared_chapter: Option<(u32, f32)>,
 }
 
 /// Tracks per-slot baselines of Kid Icarus: Uprising save files (`01.SAV`–`03.SAV`)
@@ -619,15 +621,18 @@ impl KiuSaveTracker {
                 Some(TrackerUpdate {
                     snapshot: snap,
                     unlocked_events: Vec::new(),
+                    cleared_chapter: None,
                 })
             }
             SaveFsEvent::CommittedSlot(path) => {
                 let bytes = std::fs::read(&path).ok()?;
                 let snap = KiuSaveSnapshot::parse(&bytes)?;
-                let unlocked_events = self.on_commit_snapshot(&path, snap.clone(), frame, client);
+                let (unlocked_events, cleared_chapter) =
+                    self.on_commit_snapshot_with_clear(&path, snap.clone(), frame, client);
                 Some(TrackerUpdate {
                     snapshot: snap,
                     unlocked_events,
+                    cleared_chapter,
                 })
             }
         }
@@ -648,6 +653,7 @@ impl KiuSaveTracker {
     /// Compares a newly committed save slot against its stored baseline, updating
     /// the baseline and emitting only live positive transitions. Returns the list
     /// of event names emitted for this commit.
+    #[cfg(test)]
     pub fn on_commit_snapshot(
         &mut self,
         slot: &Path,
@@ -655,11 +661,22 @@ impl KiuSaveTracker {
         frame: u64,
         client: &Client,
     ) -> Vec<String> {
+        self.on_commit_snapshot_with_clear(slot, new, frame, client).0
+    }
+
+    fn on_commit_snapshot_with_clear(
+        &mut self,
+        slot: &Path,
+        new: KiuSaveSnapshot,
+        frame: u64,
+        client: &Client,
+    ) -> (Vec<String>, Option<(u32, f32)>) {
         let Some(old) = self.baselines.insert(slot.to_path_buf(), new.clone()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
 
         let mut emitted = Vec::new();
+        let mut cleared_chapter = None;
         let mut seen = HashSet::new();
         let mut emit_event = |name: String| {
             if seen.insert(name.clone()) {
@@ -677,6 +694,7 @@ impl KiuSaveTracker {
             && (new.last_solo_chapter as usize) < CHAPTER_COUNT
         {
             let ch = new.last_solo_chapter as usize;
+            cleared_chapter = Some((new.last_solo_chapter + 1, new.last_solo_intensity));
             emit_event(format!("ch{:02}_clear", ch + 1));
             if new.solo_9_0_clears > old.solo_9_0_clears
                 && new.last_solo_intensity.is_finite()
@@ -755,7 +773,7 @@ impl KiuSaveTracker {
             }
         }
 
-        emitted
+        (emitted, cleared_chapter)
     }
 }
 
@@ -1314,5 +1332,46 @@ mod tests {
                 serde_json::json!({"t":"event","name":"ch01_intensity_9","frame":60}),
             ]
         );
+    }
+
+    #[test]
+    fn tracker_reports_cleared_chapter_and_intensity_only_on_live_clear() {
+        let set_u32 = |buf: &mut [u8], offset: usize, val: u32| {
+            buf[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let mut s0 = blank_save();
+        set_u32(&mut s0, SOLO_CHAPTERS_CLEARED_OFFSET, 10);
+
+        let mut s_fail = s0.clone();
+        set_u32(&mut s_fail, LAST_SOLO_CHAPTER_OFFSET, 4);
+        set_f32(&mut s_fail, LAST_SOLO_INTENSITY_OFFSET, 6.5);
+        s_fail[LAST_SOLO_FLAGS_OFFSET] = 0x02;
+
+        let mut s_clear = s_fail.clone();
+        set_u32(&mut s_clear, SOLO_CHAPTERS_CLEARED_OFFSET, 11);
+        set_u32(&mut s_clear, LAST_SOLO_CHAPTER_OFFSET, 4);
+        set_f32(&mut s_clear, LAST_SOLO_INTENSITY_OFFSET, 7.3);
+        s_clear[LAST_SOLO_FLAGS_OFFSET] = 0x03;
+
+        let client = Client::disabled();
+        let mut tracker = KiuSaveTracker::new();
+        let slot = Path::new("/tmp/01.SAV");
+        tracker.on_read_snapshot(slot, KiuSaveSnapshot::parse(&s0).unwrap(), 1, &client);
+
+        let (_, fail_clear) = tracker.on_commit_snapshot_with_clear(
+            slot,
+            KiuSaveSnapshot::parse(&s_fail).unwrap(),
+            2,
+            &client,
+        );
+        assert_eq!(fail_clear, None);
+
+        let (_, win_clear) = tracker.on_commit_snapshot_with_clear(
+            slot,
+            KiuSaveSnapshot::parse(&s_clear).unwrap(),
+            3,
+            &client,
+        );
+        assert_eq!(win_clear, Some((5, 7.3)));
     }
 }

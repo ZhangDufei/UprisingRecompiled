@@ -2,12 +2,13 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Kid Icarus: Uprising Recompiled",
+  "handles_discord_presence": true,
   "repo": "Angle-Brackets/UprisingRecompiled",
   "inputs": [
     {
       "id": "game",
       "role": "game",
-      "label": "Your decrypted USA (0004000000030100) or European (0004000000030200) Kid Icarus: Uprising ROM (.3ds, .cci, .zcci, .cia, or .cxi).",
+      "label": "Your decrypted USA (0004000000030100), European (0004000000030200), or Japanese (0004000000030000) Kid Icarus: Uprising ROM (.3ds, .cci, .zcci, .cia, or .cxi).",
       "formats": [
         {
           "type": "file",

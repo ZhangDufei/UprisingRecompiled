@@ -19,7 +19,7 @@
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use zakuro_gpu::{Gpu, GpuMemory, Renderer};
@@ -156,6 +156,9 @@ struct Shared {
     done: Mutex<Vec<InterruptId>>,
     done_any: AtomicBool,
     quit: AtomicBool,
+    /// Linux/Android kernel thread ID of the GPU worker (`0` if unthreaded or not yet started),
+    /// exposed for Android ADPF (`APerformanceHintManager`) session registration.
+    worker_tid: AtomicI32,
     gpu: *mut Gpu,
 }
 
@@ -175,6 +178,8 @@ pub struct GpuCell {
     scale: AtomicU32,
     /// whether frame interpolation is on, kept here to ask without waiting.
     interpolating: AtomicBool,
+    /// whether arbitrary-t (> 60 FPS) twin replay interpolation is on, kept here to ask without waiting.
+    interpolation_replay: AtomicBool,
     /// which kinds of job go to the thread, by Gx::bit, the others run at once
     /// after the thread is done with what it has. ZAKURO_GPU_ASYNC, in hex,
     /// to find which one a title cannot take late; all by default.
@@ -195,6 +200,7 @@ impl GpuCell {
             done: Mutex::new(Vec::new()),
             done_any: AtomicBool::new(false),
             quit: AtomicBool::new(false),
+            worker_tid: AtomicI32::new(0),
             gpu: gpu.get(),
         });
         let worker = threaded.then(|| {
@@ -212,7 +218,16 @@ impl GpuCell {
             log::info!("the GPU runs on a thread of its own");
         }
         let asynchronous = std::env::var("ZAKURO_GPU_ASYNC").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(!0);
-        GpuCell { gpu, shared, worker, flags, scale, interpolating: AtomicBool::new(false), asynchronous }
+        GpuCell {
+            gpu,
+            shared,
+            worker,
+            flags,
+            scale,
+            interpolating: AtomicBool::new(false),
+            interpolation_replay: AtomicBool::new(false),
+            asynchronous,
+        }
     }
 
     /// how many times the console's resolution the GPU draws at, without waiting.
@@ -261,6 +276,28 @@ impl GpuCell {
 
     pub(crate) fn set_interpolating(&self, on: bool) {
         self.interpolating.store(on, Ordering::Relaxed);
+    }
+
+    /// whether arbitrary-t (> 60 FPS) twin replay interpolation is on, without waiting.
+    pub fn interpolation_replay_enabled(&self) -> bool {
+        self.interpolation_replay.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_interpolation_replay_cached(&self, on: bool) {
+        self.interpolation_replay.store(on, Ordering::Relaxed);
+    }
+
+    /// updates `in_play` / `in_battle` / `active_battle` atomics without blocking on `gpu_thread`.
+    pub fn set_in_play_atomic(&self, on: bool) {
+        self.flags.in_play.store(on, Ordering::Relaxed);
+        self.flags.in_battle.store(on, Ordering::Relaxed);
+        self.flags.active_battle.store(on, Ordering::Relaxed);
+    }
+
+    /// returns the GPU worker's OS thread ID on Android/Linux once spawned (for ADPF sessions).
+    pub fn worker_tid(&self) -> Option<i32> {
+        let tid = self.shared.worker_tid.load(Ordering::Acquire);
+        (tid > 0).then_some(tid)
     }
 
     /// queues a job, or runs it, and gives the interrupt if it ran. else it
@@ -406,6 +443,15 @@ extern "C" {
 }
 
 fn work(shared: &Shared) {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn gettid() -> i32;
+        }
+        // SAFETY: `gettid` is a thread-safe Linux/Android syscall wrapper taking no arguments.
+        let tid = unsafe { gettid() };
+        shared.worker_tid.store(tid, Ordering::Release);
+    }
     #[cfg(target_os = "horizon")]
     // SAFETY: the frontend's, which has it linked in
     unsafe {

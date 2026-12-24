@@ -178,6 +178,24 @@ pub fn active_texture_dirs(data_dir: &Path, program_id: u64) -> Vec<PathBuf> {
     dirs
 }
 
+/// Active 3D mesh replacement directories (`meshes/`) in priority order (enabled
+/// managed mods first, followed by loose `mods/<id>/meshes`).
+pub fn active_mesh_dirs(data_dir: &Path, program_id: u64) -> Vec<PathBuf> {
+    let manifest = load_manifest(data_dir, program_id);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in manifest.mods.into_iter().filter(|entry| entry.enabled) {
+        let meshes = entry_dir(data_dir, program_id, &entry.id).join("meshes");
+        if meshes.is_dir() {
+            dirs.push(meshes);
+        }
+    }
+    let loose = dir(data_dir, program_id).join("meshes");
+    if loose.is_dir() {
+        dirs.push(loose);
+    }
+    dirs
+}
+
 fn dir_non_empty(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }

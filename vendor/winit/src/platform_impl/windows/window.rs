@@ -401,12 +401,15 @@ impl Window {
 
     #[inline]
     pub fn set_cursor(&self, cursor: Cursor) {
+        let window_state = Arc::clone(&self.window_state);
         match cursor {
             Cursor::Icon(icon) => {
                 self.window_state_lock().mouse.selected_cursor = SelectedCursor::Named(icon);
                 self.thread_executor.execute_in_thread(move || unsafe {
-                    let cursor = LoadCursorW(0, util::to_windows_cursor(icon));
-                    SetCursor(cursor);
+                    if !window_state.lock().unwrap().mouse.cursor_flags().contains(CursorFlags::HIDDEN) {
+                        let cursor = LoadCursorW(0, util::to_windows_cursor(icon));
+                        SetCursor(cursor);
+                    }
                 });
             },
             Cursor::Custom(cursor) => {
@@ -420,7 +423,9 @@ impl Window {
                 self.window_state_lock().mouse.selected_cursor =
                     SelectedCursor::Custom(new_cursor.clone());
                 self.thread_executor.execute_in_thread(move || unsafe {
-                    SetCursor(new_cursor.as_raw_handle());
+                    if !window_state.lock().unwrap().mouse.cursor_flags().contains(CursorFlags::HIDDEN) {
+                        SetCursor(new_cursor.as_raw_handle());
+                    }
                 });
             },
         }
@@ -456,12 +461,31 @@ impl Window {
 
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
-            let result = window_state
-                .lock()
-                .unwrap()
+            let mut guard = window_state.lock().unwrap();
+            let result = guard
                 .mouse
                 .set_cursor_flags(window, |f| f.set(CursorFlags::HIDDEN, !visible))
                 .map_err(|e| e.to_string());
+            if visible {
+                let in_client = guard.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW)
+                    || util::WindowArea::Inner
+                        .get_rect(window)
+                        .ok()
+                        .zip(util::get_cursor_position().ok())
+                        .is_some_and(|(r, p)| {
+                            p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+                        });
+                if in_client {
+                    let hcursor = match &guard.mouse.selected_cursor {
+                        SelectedCursor::Named(cursor_icon) => unsafe {
+                            LoadCursorW(0, util::to_windows_cursor(*cursor_icon))
+                        },
+                        SelectedCursor::Custom(cursor) => cursor.as_raw_handle(),
+                    };
+                    unsafe { SetCursor(hcursor) };
+                }
+            }
+            drop(guard);
             let _ = tx.send(result);
         });
         rx.recv().unwrap().ok();
@@ -482,6 +506,7 @@ impl Window {
             if ClientToScreen(self.hwnd(), &mut point) == false.into() {
                 return Err(ExternalError::Os(os_error!(io::Error::last_os_error())));
             }
+            util::record_recent_cursor_warp(point.x, point.y);
             if SetCursorPos(point.x, point.y) == false.into() {
                 return Err(ExternalError::Os(os_error!(io::Error::last_os_error())));
             }

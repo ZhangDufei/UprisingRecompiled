@@ -13,7 +13,9 @@ pub mod format;
 pub mod hud;
 mod interpolation;
 pub mod lighting;
+pub mod mesh_mod;
 pub mod pack;
+pub mod post_fx;
 pub mod raster;
 pub mod registers;
 pub mod renderer;
@@ -66,6 +68,12 @@ pub use hud::{
     take_hud_preview_captures, HudAnchor, HudConfig, HudPreviewCapture, HudPreviewKind,
     PowerLabelMode,
 };
+pub use post_fx::{
+    post_fx_config, post_fx_scene_mode, post_fx_z_target, set_post_fx_config,
+    set_post_fx_scene_mode, set_post_fx_z_target, DofMode, MeshTessMode, PostFxConfig,
+    PostFxPreset, PostFxSceneMode, ShadowMode, ToneMapMode,
+};
+pub use mesh_mod::{mesh_mod_registry, set_mesh_mod_registry, MeshModRegistry};
 #[cfg(feature = "vulkan")]
 pub use device::{
     set_android_driver_dirs, set_custom_vulkan_driver, set_custom_vulkan_driver_with_name,

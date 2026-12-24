@@ -3090,4 +3090,48 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn post_fx_compute_shaders_compile_to_valid_spirv() {
+        use naga::back::spv;
+        use naga::front::glsl;
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for (src_rel, spv_rel) in [
+            ("shaders/post_fx_autofocus.comp", "shaders/post_fx_autofocus.comp.spv"),
+            ("shaders/post_fx_gtao.comp", "shaders/post_fx_gtao.comp.spv"),
+            ("shaders/post_fx_bilateral.comp", "shaders/post_fx_bilateral.comp.spv"),
+            ("shaders/post_fx_ssgi_blur.comp", "shaders/post_fx_ssgi_blur.comp.spv"),
+            ("shaders/post_fx_bloom.comp", "shaders/post_fx_bloom.comp.spv"),
+            ("shaders/post_fx_dof.comp", "shaders/post_fx_dof.comp.spv"),
+            ("shaders/post_fx_shadows.comp", "shaders/post_fx_shadows.comp.spv"),
+            ("shaders/post_fx_composite.comp", "shaders/post_fx_composite.comp.spv"),
+        ] {
+            let src_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(src_rel);
+            let spv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(spv_rel);
+            let source = std::fs::read_to_string(&src_path).expect("read compute shader");
+            let module = glsl::Frontend::default()
+                .parse(&glsl::Options::from(naga::ShaderStage::Compute), &source)
+                .unwrap_or_else(|e| panic!("GLSL parse failed for {src_rel}:\n{}", e.emit_to_string(&source)));
+            let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("Naga validation failed for {src_rel}:\n{}", e.emit_to_string(&source)));
+            let options = spv::Options {
+                lang_version: (1, 0),
+                flags: spv::WriterFlags::empty(),
+                force_loop_bounding: false,
+                ..spv::Options::default()
+            };
+            let pipeline = spv::PipelineOptions {
+                shader_stage: naga::ShaderStage::Compute,
+                entry_point: "main".into(),
+            };
+            let words = spv::write_vec(&module, &info, &options, Some(&pipeline)).expect("emit SPIR-V");
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(words[0], 0x0723_0203);
+            if std::fs::read(&spv_path).ok().as_deref() != Some(bytes.as_slice()) {
+                std::fs::write(&spv_path, &bytes).expect("write SPIR-V");
+            }
+        }
+    }
 }

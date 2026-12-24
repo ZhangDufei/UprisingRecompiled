@@ -291,6 +291,16 @@ pub fn load_preloaded(
             }
         }
     }
+    if on_gpu {
+        let mesh_dirs = system
+            .config
+            .data_dir
+            .as_deref()
+            .map(|data_dir| crate::mods::active_mesh_dirs(data_dir, title.program_id()))
+            .unwrap_or_default();
+        let mesh_reg = zakuro_gpu::MeshModRegistry::open_many(&mesh_dirs).map(std::sync::Arc::new);
+        zakuro_gpu::set_mesh_mod_registry(mesh_reg);
+    }
 
     system.title = Some(title);
     Ok(system)

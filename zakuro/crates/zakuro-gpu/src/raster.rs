@@ -9321,6 +9321,59 @@ fn classify_top_hud_rect(left: f32, upper: f32, right: f32, lower: f32) -> Optio
     None
 }
 
+/// Fast check for whether a top-screen draw is an orthographic 2D battle HUD element
+/// (Health bar, Score, or flat 2D battle HUD widget, excluding perspective 3D meshes and
+/// full-screen fades) so 3D Post-FX flushes cleanly right before native 2D HUD draws
+/// even at 5:3 native aspect where no HUD widescreen transform is needed.
+fn is_orthographic_top_hud(shaded: &[Vertex], topology: u32) -> bool {
+    if shaded.len() < 3 {
+        return false;
+    }
+    let (mut draw_l, mut draw_u, mut draw_r, mut draw_d) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in shaded {
+        let w = v.clip[3];
+        if !w.is_finite() || (w - 1.0).abs() > 0.02 || !v.clip[2].is_finite() {
+            return false;
+        }
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        let (sx, sy) = (400.0 - by, 240.0 - bx);
+        if !(sx.is_finite() && sy.is_finite()) {
+            return false;
+        }
+        draw_l = draw_l.min(sx);
+        draw_u = draw_u.min(sy);
+        draw_r = draw_r.max(sx);
+        draw_d = draw_d.max(sy);
+    }
+    // Exclude full-screen fades / sky backdrops.
+    if (draw_r - draw_l) >= 380.0 && (draw_d - draw_u) >= 220.0 {
+        return false;
+    }
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let tri = [shaded[a], shaded[b], shaded[c]];
+        let (mut tl, mut tu, mut tr, mut td) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let (mut z_min, mut z_max) = (f32::MAX, f32::MIN);
+        for v in &tri {
+            let w = v.clip[3];
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            let (sx, sy) = (400.0 - by, 240.0 - bx);
+            let z = v.clip[2] / w;
+            tl = tl.min(sx);
+            tu = tu.min(sy);
+            tr = tr.max(sx);
+            td = td.max(sy);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        if (z_max - z_min) <= TOP_HUD_MAX_DZ && classify_top_hud_rect(tl, tu, tr, td).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Filters orthographic 2D triangles belonging to Pit's top-left Health bar
 /// and/or top-right Score readout.
 ///
@@ -11429,6 +11482,13 @@ pub(crate) fn ensure_portraits_on_eye<M: GpuMemory>(
     target: [u32; 3],
 ) -> bool {
     let addr = target[0];
+    #[cfg(feature = "vulkan")]
+    if let Some(hardware) = resources.hardware.as_mut() {
+        let phys = memory.translate(addr << 3);
+        if let Err(error) = hardware.apply_post_fx_for_addr(phys) {
+            log::error!("3D post-fx before portraits failed: {error}");
+        }
+    }
     if resources.portraits.primary_flushed_addr == Some(addr)
         || resources.portraits.secondary_flushed_addr == Some(addr)
     {
@@ -14386,11 +14446,13 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     || (health_s - 1.0).abs() > 1e-4
                     || (score_s - 1.0).abs() > 1e-4;
                 let need_top_transform = (scale_x - 1.0).abs() > 1e-4 || hud_scaled;
+                let post_fx_active = crate::post_fx_config().any_active();
                 if !hud_cfg.show_health
                     || !hud_cfg.show_score
                     || capture_health
                     || capture_score
                     || need_top_transform
+                    || post_fx_active
                 {
                     #[cfg(feature = "vulkan")]
                     if matches!(vertices, Vertices::Raw { .. }) {
@@ -14398,6 +14460,15 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                     }
                     if let Some(shaded) = shaded_in_order(registers, vertices) {
                         let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                        if post_fx_active && is_orthographic_top_hud(&shaded, topology) {
+                            #[cfg(feature = "vulkan")]
+                            if let Some(hardware) = resources.hardware.as_mut() {
+                                let phys = memory.translate(registers[REG_COLOR_BUFFER_ADDRESS] << 3);
+                                if let Err(error) = hardware.apply_post_fx_for_addr(phys) {
+                                    log::error!("3D post-fx before top HUD failed: {error}");
+                                }
+                            }
+                        }
                         if capture_health || capture_score {
                             collect_top_hud_preview_draws(
                                 registers,
@@ -14423,6 +14494,13 @@ fn rasterize_now<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mu
                                 TopHudFilter::KeepAll => {}
                                 TopHudFilter::CullAll => return Some(0),
                                 TopHudFilter::KeepSubset(kept) => {
+                                    #[cfg(feature = "vulkan")]
+                                    if let Some(hardware) = resources.hardware.as_mut() {
+                                        let phys = memory.translate(registers[REG_COLOR_BUFFER_ADDRESS] << 3);
+                                        if let Err(error) = hardware.apply_post_fx_for_addr(phys) {
+                                            log::error!("3D post-fx before top HUD failed: {error}");
+                                        }
+                                    }
                                     let mut regs_buf = copy_regs(registers);
                                     let regs = &mut regs_buf[..registers.len()];
                                     regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);

@@ -1,0 +1,66 @@
+#version 450
+
+// Separable 9-tap depth-aware bilateral denoiser for half-res GTAO & Rim Edge.
+// Smooths out spatial Interleaved Gradient Noise completely while preserving
+// razor-sharp depth silhouettes (zero dark halo around Pit's wings/weapons).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D ao_in;
+layout(set = 0, binding = 1) uniform sampler samp_nearest;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D ao_out;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    // (1, 0) for horizontal pass, (0, 1) for vertical pass
+    ivec2 axis;
+} p;
+
+const float WEIGHTS[5] = float[5](0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.size.x || gid.y >= p.size.y) {
+        return;
+    }
+
+    vec2 texel = 1.0 / vec2(p.size);
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.size);
+    vec4 center = textureLod(sampler2D(ao_in, samp_nearest), uv, 0.0);
+
+    // Sky pixels pass straight through cleanly
+    if (center.a > 0.5) {
+        imageStore(ao_out, gid, center);
+        return;
+    }
+
+    float center_u = center.g;
+    float ao_sum = center.r * WEIGHTS[0];
+    float rim_sum = center.b * WEIGHTS[0];
+    float w_sum = WEIGHTS[0];
+
+    // Tight depth sigma in perceptual log-depth u prevents crossing object silhouettes
+    const float inv_sigma_sq = 1.0 / (0.018 * 0.018);
+
+    for (int i = 1; i <= 4; ++i) {
+        vec2 off = vec2(p.axis) * (float(i) * texel);
+
+        vec4 s1 = textureLod(sampler2D(ao_in, samp_nearest), clamp(uv + off, texel * 0.5, vec2(1.0) - texel * 0.5), 0.0);
+        float du1 = s1.g - center_u;
+        float w1 = WEIGHTS[i] * exp(-du1 * du1 * inv_sigma_sq) * (1.0 - s1.a);
+        ao_sum += s1.r * w1;
+        rim_sum += s1.b * w1;
+        w_sum += w1;
+
+        vec4 s2 = textureLod(sampler2D(ao_in, samp_nearest), clamp(uv - off, texel * 0.5, vec2(1.0) - texel * 0.5), 0.0);
+        float du2 = s2.g - center_u;
+        float w2 = WEIGHTS[i] * exp(-du2 * du2 * inv_sigma_sq) * (1.0 - s2.a);
+        ao_sum += s2.r * w2;
+        rim_sum += s2.b * w2;
+        w_sum += w2;
+    }
+
+    float ao_clean = ao_sum / max(w_sum, 1e-4);
+    float rim_clean = rim_sum / max(w_sum, 1e-4);
+    imageStore(ao_out, gid, vec4(ao_clean, center_u, rim_clean, 0.0));
+}

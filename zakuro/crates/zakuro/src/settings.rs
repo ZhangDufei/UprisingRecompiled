@@ -3605,6 +3605,9 @@ pub struct Settings {
     pub resolution: u32,
     /// anisotropic texture filtering level for mipmapped 3D surfaces (`1` = off, up to `16`).
     pub anisotropy: u32,
+    /// 3D-only real-time lighting, GTAO, soft HDR bloom, tone mapping, atmosphere, and Dynamic DoF.
+    #[serde(default)]
+    pub post_fx: zakuro_gpu::PostFxConfig,
     /// wait for display vertical sync (FIFO / Mailbox) or unlock immediately.
     pub vsync: bool,
     /// target display frame rate cap (30, 60, 90, 120, 144, 165, 240, or Uncapped).
@@ -3917,6 +3920,7 @@ impl Default for Settings {
             hardware_rasterizer: true,
             resolution: 3,
             anisotropy: 16,
+            post_fx: zakuro_gpu::PostFxConfig::nintendo_crisp(),
             vsync: true,
             fps_limit: FpsLimit::Fps60,
             texture_packs: true,
@@ -4220,6 +4224,8 @@ impl Settings {
             kiu_common::AIR_FOV_OFFSET_MAX_DEG,
             0.0,
         );
+        self.post_fx.sanitize();
+        self.post_fx.sync_preset_label();
         self.air_aim_speed = clamp_f(self.air_aim_speed, 0.05, 3.0, 0.3);
         self.land_aim_speed = clamp_f(self.land_aim_speed, 0.05, 3.0, 0.3);
         self.pad_air_speed = clamp_f(self.pad_air_speed, 0.2, 3.0, 1.0);
@@ -5283,6 +5289,80 @@ mod tests {
         assert!((loaded.air_fov_offset - 15.0).abs() < 1e-6);
         assert!(loaded.scroll_wheel_zoom);
         assert!(loaded.menu_mouse_hover);
+    }
+
+    #[test]
+    fn post_fx_settings_roundtrip_presets_and_clamp() {
+        use zakuro_gpu::{DofMode, MeshTessMode, PostFxConfig, PostFxPreset, ShadowMode, ToneMapMode};
+
+        // Default is the recommended Nintendo Crisp preset.
+        let def = Settings::default();
+        assert_eq!(def.post_fx, PostFxConfig::nintendo_crisp());
+        assert_eq!(def.post_fx.preset, PostFxPreset::NintendoCrisp);
+        assert_eq!(def.post_fx.shadow_mode, ShadowMode::Full3d);
+        assert_eq!(def.post_fx.tess_mode, MeshTessMode::Balanced);
+        assert!(def.post_fx.any_active());
+        assert!(def.post_fx.shadows_active());
+        assert!(def.post_fx.shadow_map_active());
+        assert!(def.post_fx.pbr_active());
+        assert!(def.post_fx.ssgi_active());
+        assert!(def.post_fx.tess_active());
+
+        // Legacy TOML without `[post_fx]` loads cleanly with default Nintendo Crisp.
+        let legacy = Settings::from_toml_str("show_fps = true\n").unwrap();
+        assert_eq!(legacy.post_fx, PostFxConfig::nintendo_crisp());
+
+        // Out-of-range and NaN TOML values sanitize safely and mark Custom when divergent.
+        let bad = Settings::from_toml_str(
+            "[post_fx]\ngtao_enabled = true\ngtao_strength = 99.0\nbloom_strength = -5.0\nvibrance = nan\ndof_mode = \"cinematic\"\ndof_strength = inf\nshadow_mode = \"contact_only\"\nshadow_strength = 99.0\nshadow_softness = -2.0\npbr_strength = 99.0\npbr_bump_strength = -1.0\npbr_pom_strength = nan\nssgi_strength = 99.0\n",
+        )
+        .unwrap();
+        assert!((bad.post_fx.gtao_strength - 1.5).abs() < 1e-6);
+        assert!((bad.post_fx.bloom_strength - 0.0).abs() < 1e-6);
+        assert!((bad.post_fx.vibrance - PostFxConfig::nintendo_crisp().vibrance).abs() < 1e-6);
+        assert_eq!(bad.post_fx.dof_mode, DofMode::Cinematic);
+        assert!((bad.post_fx.dof_strength - PostFxConfig::nintendo_crisp().dof_strength).abs() < 1e-6);
+        assert_eq!(bad.post_fx.shadow_mode, ShadowMode::ContactOnly);
+        assert!((bad.post_fx.shadow_strength - 1.5).abs() < 1e-6);
+        assert!((bad.post_fx.shadow_softness - 0.25).abs() < 1e-6);
+        assert!((bad.post_fx.pbr_strength - 1.5).abs() < 1e-6);
+        assert!((bad.post_fx.pbr_bump_strength - 0.0).abs() < 1e-6);
+        assert!((bad.post_fx.pbr_pom_strength - PostFxConfig::nintendo_crisp().pbr_pom_strength).abs() < 1e-6);
+        assert!((bad.post_fx.ssgi_strength - 1.5).abs() < 1e-6);
+        assert_eq!(bad.post_fx.preset, PostFxPreset::Custom);
+
+        // Built-in presets round-trip accurately through TOML.
+        for preset in [PostFxPreset::Off, PostFxPreset::NintendoCrisp, PostFxPreset::Cinematic] {
+            let mut s = Settings::default();
+            s.post_fx = PostFxConfig::from_preset(preset);
+            let text = toml::to_string_pretty(&s).unwrap();
+            let loaded = Settings::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.post_fx.preset, preset);
+            assert_eq!(loaded.post_fx.any_active(), preset != PostFxPreset::Off);
+            assert_eq!(loaded.post_fx.shadows_active(), preset != PostFxPreset::Off);
+            assert_eq!(loaded.post_fx.pbr_active(), preset != PostFxPreset::Off);
+            assert_eq!(loaded.post_fx.ssgi_active(), preset != PostFxPreset::Off);
+        }
+
+        // Custom mix preserves exact user controls.
+        let mut custom = Settings::default();
+        custom.post_fx.tonemap = ToneMapMode::Off;
+        custom.post_fx.gtao_strength = 1.1;
+        custom.post_fx.dof_mode = DofMode::Off;
+        custom.post_fx.shadow_mode = ShadowMode::ContactOnly;
+        custom.post_fx.shadow_strength = 1.05;
+        custom.post_fx.shadow_softness = 1.45;
+        custom.post_fx.sync_preset_label();
+        assert_eq!(custom.post_fx.preset, PostFxPreset::Custom);
+        let text = toml::to_string_pretty(&custom).unwrap();
+        let loaded = Settings::from_toml_str(&text).unwrap();
+        assert_eq!(loaded.post_fx.preset, PostFxPreset::Custom);
+        assert_eq!(loaded.post_fx.tonemap, ToneMapMode::Off);
+        assert!((loaded.post_fx.gtao_strength - 1.1).abs() < 1e-6);
+        assert_eq!(loaded.post_fx.dof_mode, DofMode::Off);
+        assert_eq!(loaded.post_fx.shadow_mode, ShadowMode::ContactOnly);
+        assert!((loaded.post_fx.shadow_strength - 1.05).abs() < 1e-6);
+        assert!((loaded.post_fx.shadow_softness - 1.45).abs() < 1e-6);
     }
 
     #[test]

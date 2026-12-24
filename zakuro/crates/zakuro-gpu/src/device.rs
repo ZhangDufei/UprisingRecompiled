@@ -128,6 +128,8 @@ pub struct SharedDevice {
     pub(crate) use_push_descriptor: bool,
     /// Whether `VK_KHR/EXT_present_mode_fifo_latest_ready` was enabled on this device.
     pub(crate) fifo_latest_ready: bool,
+    /// Whether hardware `tessellation_shader` feature was enabled on this device.
+    pub(crate) tessellation_shader: bool,
 }
 
 impl SharedDevice {

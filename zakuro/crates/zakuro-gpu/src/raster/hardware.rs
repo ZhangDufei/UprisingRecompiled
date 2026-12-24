@@ -39,9 +39,12 @@ use crate::GpuMemory;
 use hasher::{QuickMap, QuickSet};
 
 mod hasher;
+mod post_fx_vk;
 
 const SHADE_SPIRV: &[u8] = include_bytes!("../../shaders/shade.vert.spv");
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/raster.vert.spv");
+const TESS_CTRL_SPIRV: &[u8] = include_bytes!("../../shaders/tess.tesc.spv");
+const TESS_EVAL_SPIRV: &[u8] = include_bytes!("../../shaders/tess.tese.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
 /// raster.frag built with WRITES_DEPTH, for the draws whose depth the
 /// rasterizer can't work out.
@@ -87,10 +90,16 @@ const VERTEX_SIZE: usize = 24 * 4;
 const PROCTEX_WORDS: usize = 8;
 /// the fog's color, and room.
 const FOG_WORDS: usize = 4;
+/// live PBR + POM parameters, flags, and key light vector at the end of `Draw`.
+const PBR_WORDS: usize = 12;
+/// smooth Phong Tessellation projection matrix (4x vec4) + params (1x vec4) at the end of `Draw`.
+const TESS_WORDS: usize = 20;
+/// total graphics descriptor bindings (`0..=2` tex, `3` UBO, `4` tables, `5..=8` vertex, `9..=11` PBR maps).
+const GRAPHICS_BINDINGS: usize = 12;
 const UNIFORM_HEADER_WORDS: usize = 12 * 4 + 4 + 3 * 4 + 4;
 const UNIFORM_LIGHTING_WORDS: usize = 328;
 const UNIFORM_TAIL_START: usize = UNIFORM_HEADER_WORDS + UNIFORM_LIGHTING_WORDS;
-const UNIFORM_WORDS: usize = UNIFORM_TAIL_START + PROCTEX_WORDS + FOG_WORDS;
+const UNIFORM_WORDS: usize = UNIFORM_TAIL_START + PROCTEX_WORDS + FOG_WORDS + PBR_WORDS + TESS_WORDS;
 const UNIFORM_SIZE: u64 = (UNIFORM_WORDS * 4) as u64;
 /// 24 lighting tables of 256 entries, each a value and a step.
 /// the lighting tables, then the procedural texture's, its noise, color
@@ -255,6 +264,13 @@ enum ReplayOp {
         try_blit: bool,
         make_upright: bool,
     },
+    /// run 3D-only Post-FX compute pipeline on twinned color+depth surfaces before 2D HUD.
+    PostFx {
+        color: usize,
+        depth: usize,
+        depth_map: DepthMap,
+        reversed_depth: bool,
+    },
 }
 
 /// triple-buffered frame tape holding one 30 Hz frame's twin operations and
@@ -354,6 +370,8 @@ struct Recorded {
     logic_op: Option<LogicOp>,
     views: [vk::ImageView; 3],
     samplers: [vk::Sampler; 3],
+    pbr_views: [vk::ImageView; 3],
+    pbr_sampler: vk::Sampler,
     uniforms: u64,
     tables: u64,
     /// where the program, its uniforms, the inputs and the indices are
@@ -674,6 +692,14 @@ struct Surface {
     overdrawn_epoch: u64,
     overdrawn_rows: Option<(u32, u32)>,
     overdrawn_pair: Option<usize>,
+    /// Number of 3D depth-using draws accumulated on this top-screen color surface since clear/transfer.
+    depth_3d_draws: u32,
+    /// Most recent depth surface paired with this color surface `(depth_idx, depth_map, reversed_depth)`.
+    paired_depth: Option<(usize, DepthMap, bool)>,
+    /// Clear depth value last written to this depth surface (default `1.0`).
+    depth_clear_value: f32,
+    /// Whether 3D Post-FX has already run on this surface for the current frame.
+    post_fx_applied: bool,
 }
 
 impl Surface {
@@ -1295,7 +1321,7 @@ impl PoolAllocator {
         let sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: MAX_SETS * 3,
+                descriptor_count: MAX_SETS * 6,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -1307,6 +1333,14 @@ impl PoolAllocator {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: MAX_SETS * 2,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: MAX_SETS * 6,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
                 descriptor_count: MAX_SETS * 2,
             },
         ];
@@ -1576,6 +1610,8 @@ struct PipelineKey {
     /// red, green, blue and alpha writes, one bit each.
     mask: u32,
     depth: bool,
+    /// whether hardware Phong Tessellation (`tess.tesc` + `tess.tese`, `PATCH_LIST`) is active.
+    tess: bool,
     vertex: VertexStage,
     /// the fragment shader's specialization constants, what decides its
     /// shape, the combiners, the units, lighting, the alpha test, depth.
@@ -1657,7 +1693,7 @@ fn key_bytes_as(key: &PipelineKey, vertex: u8) -> [u8; KEY_BYTES] {
     bytes[..4].copy_from_slice(&key.blend.unwrap_or(0).to_le_bytes());
     bytes[4] = key.blend.is_some() as u8;
     bytes[5] = key.logic_op.and_then(|op| LogicOp::ALL.iter().position(|&each| each == op)).map_or(0, |index| index as u8 + 1);
-    bytes[6] = key.depth as u8;
+    bytes[6] = (key.depth as u8) | ((key.tess as u8) << 1);
     bytes[7] = vertex;
     bytes[8..12].copy_from_slice(&key.mask.to_le_bytes());
     for (at, constant) in bytes[12..].chunks_exact_mut(4).zip(key.fragment) {
@@ -1788,7 +1824,7 @@ fn key_from_bytes(bytes: &[u8]) -> Option<PipelineKey> {
         *constant = word(at);
     }
     let blend = (bytes[4] != 0).then(|| word(0));
-    Some(PipelineKey { blend, logic_op, mask: word(8), depth: bytes[6] != 0, vertex, fragment })
+    Some(PipelineKey { blend, logic_op, mask: word(8), depth: (bytes[6] & 1) != 0, tess: (bytes[6] & 2) != 0, vertex, fragment })
 }
 
 /// Portable GPU-independent PICA200 fixed-function pipeline keys pre-recorded
@@ -1844,7 +1880,7 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
                         fragment[25] = procedural;
                         fragment[26] = lighting;
                         fragment[28] = writes;
-                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, tess: false, vertex, fragment });
                     }
                 }
             }
@@ -1881,7 +1917,7 @@ fn generic_keys_static_blend(shades: bool) -> Vec<PipelineKey> {
                     fragment[25] = 0;
                     fragment[26] = lighting;
                     fragment[28] = 0;
-                    keys.push(PipelineKey { blend, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                    keys.push(PipelineKey { blend, logic_op: None, mask: 0xF, depth, tess: false, vertex, fragment });
                 }
             }
         }
@@ -2012,6 +2048,7 @@ impl Compiler {
         kept: Option<Arc<std::path::Path>>,
         layout: vk::PipelineLayout,
         fragments: [vk::ShaderModule; 2],
+        tess_shaders: Option<[vk::ShaderModule; 2]>,
         dynamic: Dynamic,
         depth_format: vk::Format,
         libraries: Option<Arc<Libraries>>,
@@ -2049,7 +2086,7 @@ impl Compiler {
                         // for them, pipelines a tenth of a second's work
                         crate::thread_role("compiler", index);
                         let libraries = libraries.as_deref();
-                        compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, dynamic, depth_format, libraries)
+                        compile(&jobs, &sent, &device, cache, kept.as_deref(), layout, fragments, tess_shaders, dynamic, depth_format, libraries)
                     })
                     .ok()
             })
@@ -2181,6 +2218,7 @@ fn compile(
     kept: Option<&std::path::Path>,
     layout: vk::PipelineLayout,
     fragments: [vk::ShaderModule; 2],
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     dynamic: Dynamic,
     depth_format: vk::Format,
     libraries: Option<&Libraries>,
@@ -2223,7 +2261,7 @@ fn compile(
             }
         };
         drop(waiting);
-        let (made, compiled_new) = work(job, device, cache, layout, fragments, dynamic, depth_format, libraries);
+        let (made, compiled_new) = work(job, device, cache, layout, fragments, tess_shaders, dynamic, depth_format, libraries);
         if compiled_new {
             lock().compiled += 1;
         }
@@ -2242,6 +2280,7 @@ fn work(
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     fragments: [vk::ShaderModule; 2],
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     dynamic: Dynamic,
     depth_format: vk::Format,
     libraries: Option<&Libraries>,
@@ -2319,6 +2358,7 @@ fn work(
                 cache,
                 layout,
                 modules,
+                tess_shaders,
                 &key,
                 vk::PipelineCreateFlags::empty(),
                 dynamic,
@@ -2408,12 +2448,13 @@ fn compile_pipeline(
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     modules: [vk::ShaderModule; 2],
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     key: &PipelineKey,
     flags: vk::PipelineCreateFlags,
     dynamic: Dynamic,
     depth_format: vk::Format,
 ) -> Result<vk::Pipeline, String> {
-    make_pipeline(device, cache, layout, modules, key, flags, dynamic, depth_format, None)
+    make_pipeline(device, cache, layout, modules, tess_shaders, key, flags, dynamic, depth_format, None)
 }
 
 /// a pipeline for a key as compile_pipeline makes it, or one part of it
@@ -2424,6 +2465,7 @@ fn make_pipeline(
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     [vertex, fragment]: [vk::ShaderModule; 2],
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     key: &PipelineKey,
     flags: vk::PipelineCreateFlags,
     dynamic: Dynamic,
@@ -2435,22 +2477,45 @@ fn make_pipeline(
         .collect();
     let constants: Vec<u8> = key.fragment.iter().flat_map(|value| value.to_le_bytes()).collect();
     let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&constants);
-    let all_stages = [
+    let mut all_stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = Vec::with_capacity(4);
+    all_stages.push(
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vertex)
             .name(c"main"),
+    );
+    let pre_rast_count = if key.tess {
+        let Some([tcs, tes]) = tess_shaders else {
+            return Err("tessellation shaders not available on this device".to_owned());
+        };
+        all_stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_CONTROL)
+                .module(tcs)
+                .name(c"main"),
+        );
+        all_stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+                .module(tes)
+                .name(c"main"),
+        );
+        3usize
+    } else {
+        1usize
+    };
+    all_stages.push(
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(fragment)
             .name(c"main")
             .specialization_info(&specialization),
-    ];
+    );
     // a library has the stage of its part, if any
     let stages = match part {
         None => &all_stages[..],
-        Some(part) if part == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS => &all_stages[..1],
-        Some(part) if part == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER => &all_stages[1..],
+        Some(part) if part == vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS => &all_stages[..pre_rast_count],
+        Some(part) if part == vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER => &all_stages[pre_rast_count..],
         Some(_) => &[],
     };
     let bindings = [vk::VertexInputBindingDescription::default()
@@ -2473,7 +2538,13 @@ fn make_pipeline(
             .vertex_attribute_descriptions(&attributes),
         _ => vk::PipelineVertexInputStateCreateInfo::default(),
     };
-    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let topology = if key.tess {
+        vk::PrimitiveTopology::PATCH_LIST
+    } else {
+        vk::PrimitiveTopology::TRIANGLE_LIST
+    };
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+    let tessellation_state = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     // depth comes from the fragment shader, what the CPU sends it has
     // been clipped already, what the GPU shades has z clipped to 0..w.
@@ -2551,6 +2622,9 @@ fn make_pipeline(
         .dynamic_state(&dynamic)
         .layout(layout)
         .push_next(&mut rendering);
+    if key.tess && (part.is_none() || part == Some(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS)) {
+        info = info.tessellation_state(&tessellation_state);
+    }
     if part.is_some() {
         info = info.push_next(&mut library);
     }
@@ -2577,11 +2651,10 @@ pub(crate) struct Libraries {
 /// a part of a pipeline, by what decides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
-    /// whether the vertices come placed, from a vertex buffer.
-    Input(bool),
-    /// the vertex shader, and whether its vertices come placed, which
-    /// clamps depth.
-    Vertex(vk::ShaderModule, bool),
+    /// whether the vertices come placed, from a vertex buffer, and whether tessellation uses `PATCH_LIST`.
+    Input(bool, bool),
+    /// the vertex shader, whether its vertices come placed (depth clamp), and whether tessellation is attached.
+    Vertex(vk::ShaderModule, bool, bool),
     /// the fragment shader, its constants, and whether there is depth.
     Fragment(vk::ShaderModule, [u32; FRAGMENT_CONSTANTS], bool),
     /// blending, the logic op, the write mask, and whether there is depth.
@@ -2591,7 +2664,7 @@ enum Part {
 impl Part {
     fn flag(&self) -> vk::GraphicsPipelineLibraryFlagsEXT {
         match self {
-            Part::Input(_) => vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE,
+            Part::Input(..) => vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE,
             Part::Vertex(..) => vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS,
             Part::Fragment(..) => vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER,
             Part::Output(..) => vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE,
@@ -2600,7 +2673,7 @@ impl Part {
 
     fn name(&self) -> &'static str {
         match self {
-            Part::Input(_) => "vertex input",
+            Part::Input(..) => "vertex input",
             Part::Vertex(..) => "vertex stage",
             Part::Fragment(..) => "fragment stage",
             Part::Output(..) => "blending",
@@ -2614,8 +2687,8 @@ impl Part {
         let (blend, mask) = if dynamic.blend { (None, 0xF) } else { (key.blend, key.mask) };
         let logic_op = if dynamic.logic_op { None } else { key.logic_op };
         [
-            Part::Input(placed),
-            Part::Vertex(vertex, placed),
+            Part::Input(placed, key.tess),
+            Part::Vertex(vertex, placed, key.tess),
             Part::Fragment(fragment, key.fragment, key.depth),
             Part::Output(blend, logic_op, mask, key.depth),
         ]
@@ -2694,6 +2767,7 @@ fn build_pipeline(
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     modules: [vk::ShaderModule; 2],
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     key: &PipelineKey,
     flags: vk::PipelineCreateFlags,
     dynamic: Dynamic,
@@ -2701,7 +2775,7 @@ fn build_pipeline(
     libraries: Option<&Libraries>,
 ) -> Result<vk::Pipeline, String> {
     let Some(libraries) = libraries else {
-        return compile_pipeline(device, cache, layout, modules, key, flags, dynamic, depth_format);
+        return compile_pipeline(device, cache, layout, modules, tess_shaders, key, flags, dynamic, depth_format);
     };
     let fail = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
     let only_kept = flags.contains(fail);
@@ -2712,7 +2786,7 @@ fn build_pipeline(
                 return Err("part not made yet".to_owned());
             }
             let started = std::time::Instant::now();
-            let library = make_pipeline(device, cache, layout, modules, key, flags, dynamic, depth_format, Some(part.flag()));
+            let library = make_pipeline(device, cache, layout, modules, tess_shaders, key, flags, dynamic, depth_format, Some(part.flag()));
             let took = started.elapsed();
             if library.is_ok() && took.as_millis() > 250 {
                 log::info!(target: "zakuro_gpu::pipelines", "slow library: {} ms for the {}", took.as_millis(), part.name());
@@ -2764,6 +2838,7 @@ pub struct Hardware {
     fragment_shader: vk::ShaderModule,
     depth_fragment_shader: vk::ShaderModule,
     shade_shader: vk::ShaderModule,
+    tess_shaders: Option<[vk::ShaderModule; 2]>,
     /// whether draws go to shade_shader.
     shades: bool,
     /// whether programs are translated rather than interpreted.
@@ -2829,6 +2904,8 @@ pub struct Hardware {
     upright: Option<Compute>,
     /// the same writing an image, made the first time it is needed.
     upright_image: Option<Compute>,
+    /// 3D-only Post-FX compute pipelines & reusable offscreen HDR/AO/DoF targets.
+    post_fx: post_fx_vk::PostFxRuntime,
     samples: Option<Local>,
     samplers: QuickMap<(u8, Wrap, Wrap, u32, i16, u8), vk::Sampler>,
     default_sampler: vk::Sampler,
@@ -2983,7 +3060,7 @@ pub struct Hardware {
     /// the same, none after anything that could have changed them.
     last_draw_state: Option<(vk::Pipeline, DrawState)>,
     /// the graphics descriptors currently pushed/bound on `self.commands`.
-    pushed_descriptors: [Option<PushedBinding>; 9],
+    pushed_descriptors: [Option<PushedBinding>; GRAPHICS_BINDINGS],
     /// the index buffer currently bound at offset 0 (`UINT32`) on `self.commands`.
     bound_index_buffer: Option<vk::Buffer>,
     /// cached `(key, resolved_height, color_idx, depth_idx)` for the last draw
@@ -3080,17 +3157,26 @@ impl Hardware {
             // 8, what 6 holds again as a uniform buffer, which translated
             // programs read: Maxwell reads uniform buffers through its
             // constant cache, storage buffers a global load at a time
-            let bindings: Vec<_> = (0..9)
+            let tessellation_shader = shared.tessellation_shader;
+            let bindings: Vec<_> = (0..GRAPHICS_BINDINGS as u32)
                 .map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
                         .descriptor_type(match binding {
-                            0..=2 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                            0..=2 | 9..=11 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                             3 | 8 => vk::DescriptorType::UNIFORM_BUFFER,
                             _ => vk::DescriptorType::STORAGE_BUFFER,
                         })
                         .descriptor_count(1)
-                        .stage_flags(if binding < 5 { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX })
+                        .stage_flags(if binding == 3 && tessellation_shader {
+                            vk::ShaderStageFlags::FRAGMENT
+                                | vk::ShaderStageFlags::TESSELLATION_CONTROL
+                                | vk::ShaderStageFlags::TESSELLATION_EVALUATION
+                        } else if binding < 5 || binding >= 9 {
+                            vk::ShaderStageFlags::FRAGMENT
+                        } else {
+                            vk::ShaderStageFlags::VERTEX
+                        })
                 })
                 .collect();
             let set_layout_flags = if push.is_push() {
@@ -3120,6 +3206,11 @@ impl Hardware {
             let fragment_shader = module(FRAGMENT_SPIRV)?;
             let depth_fragment_shader = module(FRAGMENT_DEPTH_SPIRV)?;
             let shade_shader = module(SHADE_SPIRV)?;
+            let tess_shaders = if tessellation_shader {
+                Some([module(TESS_CTRL_SPIRV)?, module(TESS_EVAL_SPIRV)?])
+            } else {
+                None
+            };
 
             let unmade = || Buffer {
                 buffer: vk::Buffer::null(),
@@ -3174,7 +3265,7 @@ impl Hardware {
                 .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
                 .map_err(vk_error("create a pipeline cache"))?;
             log::info!("pipelines: vkCreatePipelineCache in {:.0} ms", t_cache.elapsed().as_secs_f64() * 1000.0);
-            let compiler = Compiler::start(device.clone(), pipeline_cache, kept_pipelines.clone(), layout, fragments, dynamic, depth_format, libraries.clone());
+            let compiler = Compiler::start(device.clone(), pipeline_cache, kept_pipelines.clone(), layout, fragments, tess_shaders, dynamic, depth_format, libraries.clone());
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
             let available_exts = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
@@ -3251,6 +3342,7 @@ impl Hardware {
                 fragment_shader,
                 depth_fragment_shader,
                 shade_shader,
+                tess_shaders,
                 shades,
                 translates,
                 scratch: Vec::new(),
@@ -3280,6 +3372,7 @@ impl Hardware {
                 depth_downscale: None,
                 upright: None,
                 upright_image: None,
+                post_fx: post_fx_vk::PostFxRuntime::default(),
                 samples: None,
                 samplers: QuickMap::default(),
                 default_sampler: vk::Sampler::null(),
@@ -3374,7 +3467,7 @@ impl Hardware {
                 draws: 0,
                 draw_class: u32::MAX,
                 last_draw_state: None,
-                pushed_descriptors: [None; 9],
+                pushed_descriptors: [None; GRAPHICS_BINDINGS],
                 bound_index_buffer: None,
                 last_target: None,
                 checked_epoch: 1,
@@ -3472,6 +3565,9 @@ impl Hardware {
                 log::info!(target: "zakuro_gpu::pipelines", "making the {} pipelines the title used before", used.len());
                 let mut batch = Vec::with_capacity(used.len());
                 for key in used {
+                    if key.tess && hardware.tess_shaders.is_none() {
+                        continue;
+                    }
                     if !hardware.known_keys.insert(key) {
                         continue;
                     }
@@ -3955,7 +4051,7 @@ impl Hardware {
 
     fn reset_command_state(&mut self) {
         self.last_draw_state = None;
-        self.pushed_descriptors = [None; 9];
+        self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
         self.bound_index_buffer = None;
     }
 
@@ -4460,6 +4556,8 @@ impl Hardware {
             self.clear_rows_of(index, self.surface_view(index, true), rows, pixel, twin_scale);
         }
         self.uploads = true;
+        self.surfaces[index].depth_3d_draws = 0;
+        self.surfaces[index].post_fx_applied = false;
         Ok(())
     }
 
@@ -4608,6 +4706,10 @@ impl Hardware {
                     overdrawn_epoch: 0,
                     overdrawn_rows: None,
                     overdrawn_pair: None,
+                    depth_3d_draws: 0,
+                    paired_depth: None,
+                    depth_clear_value: 1.0,
+                    post_fx_applied: false,
                 });
                 self.last_target = None;
                 self.surfaces.len() - 1
@@ -5463,6 +5565,7 @@ impl Hardware {
             self.pipeline_cache,
             self.layout,
             modules,
+            self.tess_shaders,
             &key,
             vk::PipelineCreateFlags::empty(),
             self.dynamic,
@@ -5520,7 +5623,7 @@ impl Hardware {
         let started = std::time::Instant::now();
         let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
         let libraries = self.libraries.as_deref();
-        let pipeline = build_pipeline(&self.device, self.pipeline_cache, self.layout, modules, &key, flags, self.dynamic, self.depth_format, libraries);
+        let pipeline = build_pipeline(&self.device, self.pipeline_cache, self.layout, modules, self.tess_shaders, &key, flags, self.dynamic, self.depth_format, libraries);
         let Ok(pipeline) = pipeline else {
             // a driver should turn it down at once, one that takes long holds the frame up
             let took = started.elapsed().as_secs_f64() * 1000.0;
@@ -5591,7 +5694,7 @@ impl Hardware {
             VertexStage::Placed => VertexStage::Placed,
             _ => VertexStage::Interpreted,
         };
-        let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
+        let generic = PipelineKey { vertex, tess: false, fragment: generic(&key.fragment), ..key };
         if self.generic {
             return Ok((self.pipeline(generic)?, false));
         }
@@ -5629,7 +5732,7 @@ impl Hardware {
         }
         // meanwhile, or for good when the driver turned it down
         if let VertexStage::Translated(_) = key.vertex {
-            let interpreted = PipelineKey { vertex: VertexStage::Interpreted, ..key };
+            let interpreted = PipelineKey { vertex: VertexStage::Interpreted, tess: false, ..key };
             if self.waits || self.pipelines.contains_key(&interpreted) {
                 return Ok((self.pipeline(interpreted)?, false));
             }
@@ -5840,6 +5943,12 @@ impl Hardware {
             surface.checked = cfg!(target_os = "horizon");
             surface.replaced();
             surface.cleared_to = Some((surface.generation, cleared_to));
+            surface.depth_3d_draws = 0;
+            surface.post_fx_applied = false;
+            if matches!(kind, Kind::Depth(_)) {
+                // SAFETY: `cleared_to` was constructed with `depth_stencil` for `Kind::Depth`.
+                surface.depth_clear_value = unsafe { cleared_to.depth_stencil.depth };
+            }
             if cfg!(target_os = "horizon") {
                 self.checked_epoch += 1;
             }
@@ -6132,7 +6241,7 @@ impl Hardware {
                 None => return,
             },
         };
-        let (made, compiled_new) = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.dynamic, self.depth_format, self.libraries.as_deref());
+        let (made, compiled_new) = work(job, &self.device, self.pipeline_cache, self.layout, self.fragment_modules(), self.tess_shaders, self.dynamic, self.depth_format, self.libraries.as_deref());
         if compiled_new {
             self.pipeline_cache_dirty = true;
         }
@@ -6195,20 +6304,26 @@ impl Hardware {
                     Entry::Occupied(_) => unsafe { self.device.destroy_pipeline(pipeline, None) },
                 }
             }
-            Made::Compiled(key, Err(error)) => match key.vertex {
-                // a translated program the driver turns down goes back to
-                // the interpreter
-                VertexStage::Translated(failed) => {
-                    log::warn!("a translated vertex shader could not be used, {error}, interpreting it");
-                    for translation in self.translated.values_mut() {
-                        if *translation == Translation::Done(failed) {
-                            *translation = Translation::Failed;
+            Made::Compiled(key, Err(error)) => {
+                if key.tess {
+                    log::warn!("tessellated pipeline could not be compiled ({error}), drawing flat");
+                } else {
+                    match key.vertex {
+                        // a translated program the driver turns down goes back to
+                        // the interpreter
+                        VertexStage::Translated(failed) => {
+                            log::warn!("a translated vertex shader could not be used, {error}, interpreting it");
+                            for translation in self.translated.values_mut() {
+                                if *translation == Translation::Done(failed) {
+                                    *translation = Translation::Failed;
+                                }
+                            }
                         }
+                        // the generic fragment shader goes on drawing it
+                        _ => log::warn!("could not compile a pipeline, {error}, drawing through the generic one"),
                     }
                 }
-                // the generic fragment shader goes on drawing it
-                _ => log::warn!("could not compile a pipeline, {error}, drawing through the generic one"),
-            },
+            }
         }
     }
 
@@ -6221,7 +6336,8 @@ impl Hardware {
         shading: &Shading,
         depth_map: DepthMap,
         stage_program: bool,
-    ) -> Result<[(u64, u64); 4], String> {
+        tex0_info: (&str, u64),
+    ) -> Result<([(u64, u64); 4], usize), String> {
         let unit = shading.unit;
         let program = if stage_program {
             let fingerprint = unit.fingerprint();
@@ -6262,31 +6378,137 @@ impl Hardware {
         let mut attributes = [[0u32; 4]; INPUT_REGISTERS];
         let mut defaults = [crate::shader::ZERO; INPUT_REGISTERS];
         let mut starts = [0u32; 12];
-        let input_bytes = match shading.inputs {
-            Inputs::Decoded(decoded) => {
-                // the registers a vertex reads in turn, four floats each
-                let stride = registers.len() as u32 * 16;
-                for (slot, &register) in registers.iter().enumerate() {
-                    attributes[register] = [0, stride, (slot as u32 * 16) | 3 << 8 | 4 << 16, 0];
-                }
-                ((decoded.len() * registers.len()).max(1) * 16) as u64
-            }
-            Inputs::Raw(raw) => {
-                // each array from a word on, and a word after the last, a
-                // value can run into the word after its own
-                let mut total = 0;
-                for (start, &(_, len)) in starts.iter_mut().zip(&raw.arrays) {
-                    *start = total;
-                    total += len.div_ceil(4) * 4;
-                }
-                for &register in registers {
-                    defaults[register] = raw.defaults[register];
-                    if let Some(field) = raw.fields[register] {
-                        let format = field.offset | field.ty << 8 | field.count << 16;
-                        attributes[register] = [starts[field.array], field.stride, format, 0];
+
+        // Non-destructive 3D mesh replacement & live export (`mesh_mod`):
+        let mut mesh_replacement: Option<Arc<crate::mesh_mod::ReplacementMesh>> = None;
+        if shading.geometry.is_none() && shading.indices.len() >= 18 && shading.indices.len() % 3 == 0 {
+            if let Some(reg) = crate::mesh_mod_registry() {
+                if reg.replacement_count() > 0 || reg.is_dumping() {
+                    let max_vert_plus_one = shading.indices.iter().copied().max().unwrap_or(0) as usize + 1;
+                    if max_vert_plus_one >= 3 && max_vert_plus_one <= 32768 {
+                        let mesh_hash_opt = match shading.inputs {
+                            Inputs::Decoded(decoded) if decoded.len() >= max_vert_plus_one => Some(
+                                crate::mesh_mod::compute_mesh_hash(
+                                    read as u32,
+                                    shading.indices,
+                                    |i| [decoded[i][0][0], decoded[i][0][1], decoded[i][0][2]],
+                                    max_vert_plus_one,
+                                ),
+                            ),
+                            Inputs::Raw(raw) => raw.fields[0].and_then(|pf| {
+                                let (addr, len) = *raw.arrays.get(pf.array)?;
+                                let bytes = memory.slice(addr, len as usize)?;
+                                let def0 = raw.defaults[0];
+                                Some(crate::mesh_mod::compute_mesh_hash(
+                                    read as u32,
+                                    shading.indices,
+                                    |i| {
+                                        let v = crate::mesh_mod::decode_raw_attr(
+                                            bytes, i, pf.stride, pf.offset, pf.ty, pf.count, def0,
+                                        );
+                                        [v[0], v[1], v[2]]
+                                    },
+                                    max_vert_plus_one,
+                                ))
+                            }),
+                            _ => None,
+                        };
+                        if let Some(mesh_hash) = mesh_hash_opt {
+                            if reg.is_dumping() && self.pass != Pass::Twin {
+                                let mut field_counts = [0u32; INPUT_REGISTERS];
+                                let decoded_vec: Option<Vec<[Vec4; INPUT_REGISTERS]>> = match shading.inputs {
+                                    Inputs::Decoded(decoded) if decoded.len() >= max_vert_plus_one => {
+                                        for &r in registers {
+                                            field_counts[r] = 4;
+                                        }
+                                        Some(decoded[..max_vert_plus_one].to_vec())
+                                    }
+                                    Inputs::Raw(raw) => {
+                                        for &r in registers {
+                                            if let Some(f) = raw.fields[r] {
+                                                field_counts[r] = f.count;
+                                            }
+                                        }
+                                        let mut out = vec![raw.defaults; max_vert_plus_one];
+                                        let mut ok = true;
+                                        for (arr_idx, &(addr, len)) in raw.arrays.iter().enumerate() {
+                                            if !registers.iter().any(|&r| raw.fields[r].is_some_and(|f| f.array == arr_idx)) {
+                                                continue;
+                                            }
+                                            let Some(bytes) = memory.slice(addr, len as usize) else {
+                                                ok = false;
+                                                break;
+                                            };
+                                            for &r in registers {
+                                                if let Some(f) = raw.fields[r].filter(|f| f.array == arr_idx) {
+                                                    for (vi, vregs) in out.iter_mut().enumerate() {
+                                                        vregs[r] = crate::mesh_mod::decode_raw_attr(
+                                                            bytes, vi, f.stride, f.offset, f.ty, f.count, raw.defaults[r],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ok.then_some(out)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(ref dv) = decoded_vec {
+                                    reg.maybe_dump(
+                                        mesh_hash,
+                                        read as u32,
+                                        registers,
+                                        dv,
+                                        shading.indices,
+                                        &field_counts,
+                                        tex0_info.0,
+                                        tex0_info.1,
+                                    );
+                                }
+                            }
+                            if let Some(rep) = reg.get(mesh_hash) {
+                                mesh_replacement = Some(rep.clone());
+                            }
+                        }
                     }
                 }
-                total as u64 + 4
+            }
+        }
+
+        let input_bytes = if let Some(ref rep) = mesh_replacement {
+            let stride = registers.len() as u32 * 16;
+            for (slot, &register) in registers.iter().enumerate() {
+                defaults[register] = rep.meta.reg_defaults[register];
+                attributes[register] = [0, stride, (slot as u32 * 16) | (3 << 8) | (4 << 16), 0];
+            }
+            ((rep.vertices.len() * registers.len()).max(1) * 16) as u64
+        } else {
+            match shading.inputs {
+                Inputs::Decoded(decoded) => {
+                    // the registers a vertex reads in turn, four floats each
+                    let stride = registers.len() as u32 * 16;
+                    for (slot, &register) in registers.iter().enumerate() {
+                        attributes[register] = [0, stride, (slot as u32 * 16) | 3 << 8 | 4 << 16, 0];
+                    }
+                    ((decoded.len() * registers.len()).max(1) * 16) as u64
+                }
+                Inputs::Raw(raw) => {
+                    // each array from a word on, and a word after the last, a
+                    // value can run into the word after its own
+                    let mut total = 0;
+                    for (start, &(_, len)) in starts.iter_mut().zip(&raw.arrays) {
+                        *start = total;
+                        total += len.div_ceil(4) * 4;
+                    }
+                    for &register in registers {
+                        defaults[register] = raw.defaults[register];
+                        if let Some(field) = raw.fields[register] {
+                            let format = field.offset | field.ty << 8 | field.count << 16;
+                            attributes[register] = [starts[field.array], field.stride, format, 0];
+                        }
+                    }
+                    total as u64 + 4
+                }
             }
         };
         // the arrays go in as slices, a flattened iterator has no length to
@@ -6323,32 +6545,41 @@ impl Hardware {
 
         // the draw in between reads the vertices its own draw staged just
         // before, only its uniforms differ
-        let index_bytes = (shading.indices.len() * 4) as u64;
+        let active_indices: &[u32] = match &mesh_replacement {
+            Some(rep) => &rep.indices,
+            None => shading.indices,
+        };
+        let index_bytes = (active_indices.len() * 4) as u64;
         if let Some((batch, inputs, indices)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
             if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes {
-                return Ok([program, (uniforms, shading_size), inputs, indices]);
+                return Ok(([program, (uniforms, shading_size), inputs, indices], active_indices.len()));
             }
         }
 
         let inputs = self.stage(input_bytes, self.storage_alignment)?;
-        match shading.inputs {
-            Inputs::Decoded(decoded) => {
-                let staging = self.ring(inputs, input_bytes);
-                // the inner loop copies a register at a time, simple enough to
-                // run at memory speed, a vertex can have thousands of them
-                let mut out = staging.as_chunks_mut::<16>().0.iter_mut();
-                for input in decoded {
-                    for &register in registers {
-                        let Some(slot) = out.next() else { break };
-                        let [x, y, z, w] = input[register].map(f32::to_le_bytes);
-                        *slot = [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], z[0], z[1], z[2], z[3], w[0], w[1], w[2], w[3]];
+        if let Some(ref rep) = mesh_replacement {
+            let staging = self.ring(inputs, input_bytes);
+            rep.pack_for_registers(registers, staging);
+        } else {
+            match shading.inputs {
+                Inputs::Decoded(decoded) => {
+                    let staging = self.ring(inputs, input_bytes);
+                    // the inner loop copies a register at a time, simple enough to
+                    // run at memory speed, a vertex can have thousands of them
+                    let mut out = staging.as_chunks_mut::<16>().0.iter_mut();
+                    for input in decoded {
+                        for &register in registers {
+                            let Some(slot) = out.next() else { break };
+                            let [x, y, z, w] = input[register].map(f32::to_le_bytes);
+                            *slot = [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3], z[0], z[1], z[2], z[3], w[0], w[1], w[2], w[3]];
+                        }
                     }
                 }
-            }
-            Inputs::Raw(raw) => {
-                for (&(addr, len), &start) in raw.arrays.iter().zip(&starts) {
-                    let bytes = memory.slice(addr, len as usize).ok_or("a vertex array is not in one piece")?;
-                    self.ring(inputs + start as u64, len as u64).copy_from_slice(bytes);
+                Inputs::Raw(raw) => {
+                    for (&(addr, len), &start) in raw.arrays.iter().zip(&starts) {
+                        let bytes = memory.slice(addr, len as usize).ok_or("a vertex array is not in one piece")?;
+                        self.ring(inputs + start as u64, len as u64).copy_from_slice(bytes);
+                    }
                 }
             }
         }
@@ -6359,20 +6590,20 @@ impl Hardware {
             // SAFETY: the ring range was staged for these u32 indices
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    shading.indices.as_ptr() as *const u8,
+                    active_indices.as_ptr() as *const u8,
                     self.ring(indices, index_bytes).as_mut_ptr(),
                     index_bytes as usize,
                 );
             }
         }
         #[cfg(not(target_endian = "little"))]
-        for (out, index) in self.ring(indices, index_bytes).as_chunks_mut::<4>().0.iter_mut().zip(shading.indices) {
+        for (out, index) in self.ring(indices, index_bytes).as_chunks_mut::<4>().0.iter_mut().zip(active_indices) {
             *out = index.to_le_bytes();
         }
         if self.pass == Pass::Twinned {
             self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes)));
         }
-        Ok([program, (uniforms, shading_size), (inputs, input_bytes), (indices, index_bytes)])
+        Ok(([program, (uniforms, shading_size), (inputs, input_bytes), (indices, index_bytes)], active_indices.len()))
     }
 
     pub(crate) fn take_replay_placed_delta(&mut self) -> Option<crate::interpolation::UniformDelta> {
@@ -6857,6 +7088,77 @@ impl Hardware {
         }
         fragment[27] = r[REG_ALPHA_TEST] & 0x71;
         fragment[28] = depth_flags | ((writes_depth as u32) * WRITES_DEPTH);
+        let pbr_cfg = crate::post_fx_config();
+        let pbr_scene_mode = crate::post_fx_scene_mode();
+        let is_top_3d_for_pbr = Self::is_top_3d_surface(&self.surfaces[color]);
+        let has_proj_depth_for_pbr = depth_map.w_buffer || depth_map.scale.abs() > 0.01;
+        let is_sky_like_for_pbr =
+            !depth_write || !depth_test || depth_compare == vk::CompareOp::ALWAYS;
+        let is_non_pbr_tex = draw.textures[0]
+            .as_ref()
+            .and_then(|t| t.replacement.as_ref())
+            .and_then(|m| m.source_path())
+            .is_some_and(|path| {
+                path.components().any(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .is_some_and(|s| {
+                            s.eq_ignore_ascii_case("menu")
+                                || s.eq_ignore_ascii_case("text")
+                                || s.eq_ignore_ascii_case("info")
+                                || s.eq_ignore_ascii_case("effect")
+                                || s.eq_ignore_ascii_case("effects")
+                        })
+                })
+            });
+        let tess_proj_opt = match draw.geometry {
+            Geometry::Shaded(shading) if shading.geometry.is_none() => {
+                post_fx_vk::detect_proj_from_float_uniforms(&shading.unit.float_uniforms)
+            }
+            _ => None,
+        };
+        // KIU: Pit switches to alpha blending while flashing in flight. The
+        // opaque and blended passes need the same silhouette. Match the shared
+        // body material AND the observed submeshes; leave feathers/FX alone.
+        let pit_surface = matches!(draw.geometry,
+            Geometry::Shaded(s) if matches!(s.indices.len(), 1311 | 1359 | 138 | 750))
+            && draw.textures[0].as_ref().and_then(|t| t.replacement.as_ref())
+                .and_then(|m| m.source_path()).and_then(|p| p.file_name())
+                .is_some_and(|n| n == "tex1_16x16_8C118C022F62B2C5_12_mip0.png");
+        let tess_active = self.tess_shaders.is_some()
+            && pbr_cfg.tess_active()
+            && pbr_scene_mode != crate::PostFxSceneMode::Menu2d
+            && is_top_3d_for_pbr
+            && matches!(
+                draw.geometry,
+                Geometry::Shaded(s) if s.geometry.is_none() && s.indices.len() >= 18 && s.indices.len() % 3 == 0
+            )
+            && draw.lighting.is_some()
+            && (blend.is_none() || pit_surface)
+            && logic_op.is_none()
+            && depth.is_some()
+            && has_proj_depth_for_pbr
+            && !is_sky_like_for_pbr
+            && !is_non_pbr_tex
+            && tess_proj_opt.is_some();
+
+        if tess_active {
+            static TESS_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TESS_LOG.get_or_init(|| std::env::var_os("ZAKURO_TESS_LOG").is_some()) {
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static N_TESS: AtomicU64 = AtomicU64::new(0);
+                let n = N_TESS.fetch_add(1, Relaxed) + 1;
+                if n <= 5 || n % 500 == 0 {
+                    log::info!(
+                        target: "zakuro_gpu::diag",
+                        "Phong Tessellation active: {n} curved 3D draws so far (mode={:?}, indices={})",
+                        pbr_cfg.tess_mode,
+                        match draw.geometry { Geometry::Shaded(s) => s.indices.len(), _ => 0 }
+                    );
+                }
+            }
+        }
+
         // resolve the pipeline before staging geometry so translated draws skip
         // staging the 16.5 KiB program SSBO when not standing in with the
         // interpreter
@@ -6866,6 +7168,7 @@ impl Hardware {
             logic_op: logic_op.filter(|_| !dynamic.logic_op),
             mask: if dynamic.blend { 0xF } else { color_mask },
             depth: depth.is_some(),
+            tess: tess_active,
             vertex,
             fragment,
         };
@@ -6875,6 +7178,24 @@ impl Hardware {
             false => self.pipeline_for(key, translating)?,
         };
 
+        // Diagnose exact pipeline hits separately from flat stand-ins, once per material.
+        static TRACE_ROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE_ROUND.get_or_init(|| std::env::var_os("ZAKURO_TRACE_ROUND").is_some()) && is_top_3d_for_pbr {
+            if let Geometry::Shaded(s) = draw.geometry {
+                let path = draw.textures[0].as_ref().and_then(|t| t.replacement.as_ref())
+                    .and_then(|m| m.source_path()).map(|p| p.display().to_string()).unwrap_or_default();
+                let exact_hit = tess_active && self.pipelines.get(&key) == Some(&pipeline);
+                let data = format!("n={} tess={} exact={} lit={} proj={} blend={} depth={} sky={} geom={} tex={}",
+                    s.indices.len(), tess_active, exact_hit, draw.lighting.is_some(), tess_proj_opt.is_some(),
+                    blend.is_some(), depth.is_some(), is_sky_like_for_pbr, s.geometry.is_some(), path);
+                static SEEN_ROUND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                    std::sync::LazyLock::new(Default::default);
+                if let Ok(mut seen) = SEEN_ROUND.lock() {
+                    if seen.len() < 4000 && seen.insert(data.clone()) { log::info!(target:"zakuro_gpu::diag", "round {data}"); }
+                }
+            }
+        }
+
         let (vertex_count, (vertex_offset, index_offset), shaded) = match draw.geometry {
             Geometry::Placed { vertices, indices, .. } => {
                 self.flip_v = flip;
@@ -6882,9 +7203,154 @@ impl Hardware {
                 (indices.len(), offsets, None)
             }
             Geometry::Shaded(shading) => {
-                let staged = self.stage_shading(memory, shading, depth_map, !translated_vertex)?;
-                (shading.indices.len(), (0, 0), Some(staged))
+                let tex0_name = draw.textures[0]
+                    .as_ref()
+                    .and_then(|t| t.replacement.as_ref())
+                    .and_then(|m| m.source_path())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let tex0_hash = draw.textures[0]
+                    .as_ref()
+                    .and_then(|t| t.replacement.as_ref())
+                    .map_or(0, |m| m.hash());
+                let (staged, active_count) = self.stage_shading(
+                    memory,
+                    shading,
+                    depth_map,
+                    !translated_vertex,
+                    (tex0_name, tex0_hash),
+                )?;
+                (active_count, (0, 0), Some(staged))
             }
+        };
+
+        let mut pbr_views = [self.blank.view; 3];
+        let mut pbr_map_mask = 0u32;
+        let mut tex0_is_hd = false;
+        let mut tex0_dims = (64u32, 64u32);
+        if let Some(bound0) = &draw.textures[0] {
+            tex0_dims = (bound0.width.max(1), bound0.height.max(1));
+            if let Some(mat0) = &bound0.replacement {
+                if let Some(rep0) = self.replaced.get(&mat0.hash()) {
+                    tex0_is_hd = true;
+                    tex0_dims = (rep0.width.max(1), rep0.height.max(1));
+                }
+                static NO_CHORD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let allow_chord = !*NO_CHORD.get_or_init(|| std::env::var_os("ZAKURO_PBR_NO_CHORD").is_some());
+                if pbr_cfg.pbr_active() && allow_chord && bound0.drawn.is_none() {
+                    if let Some(pbr) = mat0.pbr() {
+                        let base_size = (bound0.width, bound0.height);
+                        if let Some(nrm) = &pbr.normal {
+                            if let Some((v, _)) = self.replacement(nrm, base_size) {
+                                pbr_views[0] = v;
+                                pbr_map_mask |= 2;
+                            }
+                        }
+                        if let Some(orm) = &pbr.orm {
+                            if let Some((v, _)) = self.replacement(orm, base_size) {
+                                pbr_views[1] = v;
+                                pbr_map_mask |= 4;
+                            }
+                        }
+                        if let Some(emi) = &pbr.emissive {
+                            if let Some((v, _)) = self.replacement(emi, base_size) {
+                                pbr_views[2] = v;
+                                pbr_map_mask |= 8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pbr_sampler = if (enabled & 1) != 0 { samplers[0] } else { self.default_sampler };
+
+        let (pbr_sun_dir, pbr_is_indoor) = self.post_fx.live_pbr_light();
+        let is_perspective_3d = matches!(draw.geometry, Geometry::Shaded(_))
+            && self
+                .post_fx
+                .is_3d_world_pbr_draw(&self.shading.last, draw.lighting.is_some(), pbr_scene_mode);
+        // Allow the same depth-writing, lit body parts as the tessellation pass.
+        // No POM on moving characters. Keep the old path for other alpha draws.
+        static PIT_MATERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pit_material = pit_surface && draw.lighting.is_some() && tess_proj_opt.is_some()
+            && *PIT_MATERIAL.get_or_init(|| std::env::var_os("ZAKURO_NO_PIT_MATERIAL").is_none());
+        let pbr_3d_active = pbr_cfg.pbr_active()
+            && pbr_scene_mode != crate::PostFxSceneMode::Menu2d
+            && is_top_3d_for_pbr
+            && is_perspective_3d
+            && depth.is_some()
+            && has_proj_depth_for_pbr
+            && !is_sky_like_for_pbr
+            && (blend.is_none() || pit_material)
+            && logic_op.is_none()
+            && !is_non_pbr_tex
+            && (enabled & 1) != 0
+            && draw.textures[0].as_ref().is_some_and(|t| t.drawn.is_none());
+
+        // Optional diagnostic dump of 3D HD texture paths actually rendered (for targeted CHORD PBR runs).
+        if pbr_3d_active {
+            static DUMP_USED: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+            if let Some(dump_path) = DUMP_USED.get_or_init(|| std::env::var_os("ZAKURO_DUMP_USED_TEXTURES").map(std::path::PathBuf::from)) {
+                if let Some(path) = draw.textures[0].as_ref().and_then(|t| t.replacement.as_ref()).and_then(|m| m.source_path()) {
+                    static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> = std::sync::Mutex::new(None);
+                    if let Ok(mut guard) = LOGGED.lock() {
+                        let set = guard.get_or_insert_with(Default::default);
+                        if set.insert(path.to_path_buf()) {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dump_path) {
+                                let _ = writeln!(f, "{}", path.display());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (pbr_vp_w, pbr_vp_h) = match draw.geometry {
+            Geometry::Shaded(shading) => (shading.viewport.2, shading.viewport.3),
+            Geometry::Placed { .. } => (width, height),
+        };
+        let pbr_scale = self.surfaces[color].scale as f32;
+        let vp_w_px = (pbr_vp_w * pbr_scale).round().clamp(1.0, 65535.0) as u32;
+        let vp_h_px = (pbr_vp_h * pbr_scale).round().clamp(1.0, 65535.0) as u32;
+        let pbr_flag_bits = (pbr_3d_active as u32)
+            | pbr_map_mask
+            | ((draw.lighting.is_some() as u32) << 4)
+            | ((pbr_is_indoor as u32) << 5)
+            | ((blend.is_some() as u32) << 6)
+            | ((tex0_is_hd as u32) << 7)
+            | ((pit_material as u32) << 8);
+        if pit_material && *TRACE_ROUND.get_or_init(|| false) {
+            static SEEN_MAT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+                std::sync::LazyLock::new(Default::default);
+            let labels = draw.textures.iter().map(|t| t.as_ref().map(|v| {
+                let name = v.replacement.as_ref().and_then(|m| m.source_path()).and_then(|p| p.file_name());
+                format!("{}x{}:{name:?}",v.width,v.height)
+            })).collect::<Vec<_>>();
+            let msg = format!("PitPBR active={pbr_3d_active} mask={pbr_map_mask} blend={} units={enabled} {labels:?}",blend.is_some());
+            if let Ok(mut seen) = SEEN_MAT.lock() {
+                if seen.len() < 48 && seen.insert(msg.clone()) { log::info!(target:"zakuro_gpu::diag", "{msg}"); }
+            }
+        }
+        let pbr_str = if pbr_3d_active { pbr_cfg.pbr_strength } else { 0.0 };
+        let pbr_bump = if pbr_3d_active { pbr_cfg.pbr_bump_strength } else { 0.0 };
+        // POM raymarching belongs strictly on static architecture (`draw.lighting.is_none()`):
+        // lit 3D characters use tight anime UV atlases where POM smears adjacent pixels into dark lines!
+        let pbr_pom = if pbr_3d_active && blend.is_none() && draw.lighting.is_none() {
+            pbr_cfg.pbr_pom_strength
+        } else {
+            0.0
+        };
+        let pbr_top_aspect = crate::top_aspect();
+        static ROUND_MARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tess_proj_mat = tess_proj_opt.unwrap_or([[0.0; 4]; 4]);
+        let (tess_max_lvl, tess_alpha) = if tess_active {
+            let (level, alpha) = pbr_cfg.tess_mode.shader_params();
+            // The enhanced curve is Ultra-only. Balanced retains stock geometry.
+            (level, if pit_surface && pbr_cfg.tess_mode == crate::MeshTessMode::Ultra { 0.78 } else { alpha })
+        } else {
+            (0.0, 0.0)
         };
 
         {
@@ -6916,6 +7382,42 @@ impl Hardware {
                 0,
                 0,
                 0,
+                // pbr_params
+                pbr_str.to_bits(),
+                pbr_bump.to_bits(),
+                pbr_pom.to_bits(),
+                pbr_str.to_bits(),
+                // pbr_flags
+                pbr_flag_bits,
+                tex0_dims.0,
+                tex0_dims.1,
+                (vp_w_px << 16) | vp_h_px,
+                // pbr_light
+                pbr_sun_dir[0].to_bits(),
+                pbr_sun_dir[1].to_bits(),
+                pbr_sun_dir[2].to_bits(),
+                pbr_top_aspect.to_bits(),
+                // tess_proj[0..4] + tess_params
+                tess_proj_mat[0][0].to_bits(),
+                tess_proj_mat[0][1].to_bits(),
+                tess_proj_mat[0][2].to_bits(),
+                tess_proj_mat[0][3].to_bits(),
+                tess_proj_mat[1][0].to_bits(),
+                tess_proj_mat[1][1].to_bits(),
+                tess_proj_mat[1][2].to_bits(),
+                tess_proj_mat[1][3].to_bits(),
+                tess_proj_mat[2][0].to_bits(),
+                tess_proj_mat[2][1].to_bits(),
+                tess_proj_mat[2][2].to_bits(),
+                tess_proj_mat[2][3].to_bits(),
+                tess_proj_mat[3][0].to_bits(),
+                tess_proj_mat[3][1].to_bits(),
+                tess_proj_mat[3][2].to_bits(),
+                tess_proj_mat[3][3].to_bits(),
+                tess_max_lvl.to_bits(),
+                (if *ROUND_MARK.get_or_init(|| std::env::var_os("ZAKURO_ROUND_MARK").is_some()) { -tess_alpha } else { tess_alpha }).to_bits(),
+                0.02f32.to_bits(),
+                0.28f32.to_bits(),
             ];
             match draw.lighting {
                 Some(lighting) => {
@@ -7032,6 +7534,8 @@ impl Hardware {
             logic_op,
             views,
             samplers,
+            pbr_views,
+            pbr_sampler,
             uniforms: uniform_offset,
             tables,
             shaded,
@@ -7040,7 +7544,47 @@ impl Hardware {
             count: vertex_count as u32,
         };
         if real {
+            let tests_depth = depth.is_some() && depth_test && depth_compare != vk::CompareOp::ALWAYS;
+            let writes_3d_depth = depth.is_some() && depth_write;
+            let is_top_3d = Self::is_top_3d_surface(&self.surfaces[color]);
             self.record(&recorded);
+            if is_top_3d && (writes_3d_depth || tests_depth) {
+                if let Some(d_idx) = depth {
+                    let is_first_3d_draw = self.surfaces[color].depth_3d_draws == 0;
+                    self.surfaces[color].depth_3d_draws = self.surfaces[color].depth_3d_draws.saturating_add(1);
+                    let has_proj_depth = depth_map.w_buffer || depth_map.scale.abs() > 0.01;
+                    let should_update = self.surfaces[color].paired_depth.is_none()
+                        || (writes_3d_depth && has_proj_depth)
+                        || (has_proj_depth && self.surfaces[color].paired_depth.is_some_and(|(_, dm, _)| !dm.w_buffer && dm.scale.abs() <= 0.01));
+                    if should_update {
+                        let rev = matches!(depth_compare, vk::CompareOp::GREATER | vk::CompareOp::GREATER_OR_EQUAL);
+                        self.surfaces[color].paired_depth = Some((d_idx, depth_map, rev));
+                    }
+                    if writes_3d_depth && has_proj_depth {
+                        if let (Geometry::Shaded(shading), Some(staged)) = (&draw.geometry, recorded.shaded) {
+                            let vertex_module = match vertex {
+                                VertexStage::Translated(m) if recorded.translated_vertex => Some(m),
+                                _ => None,
+                            };
+                            let sun = draw.lighting.as_ref().and_then(|l| l.primary_sun());
+                            let alpha_tested = (r[REG_ALPHA_TEST] & 1) != 0 && ((r[REG_ALPHA_TEST] >> 4) & 7) != 1;
+                            self.record_shadow_draw(
+                                is_first_3d_draw,
+                                vertex_module,
+                                shading.geometry.is_some(),
+                                draw.lighting.is_some(),
+                                sun,
+                                blend.is_none() && color_mask != 0,
+                                alpha_tested,
+                                cull,
+                                staged[2],
+                                staged[3].0,
+                                recorded.count,
+                            );
+                        }
+                    }
+                }
+            }
         }
         if twin {
             let t_scale = self.surfaces[color].twin_scale;
@@ -7171,6 +7715,12 @@ impl Hardware {
                 .image_view(r.views[unit])
                 .image_layout(vk::ImageLayout::GENERAL)]
         });
+        let pbr_image_infos: [[vk::DescriptorImageInfo; 1]; 3] = std::array::from_fn(|idx| {
+            [vk::DescriptorImageInfo::default()
+                .sampler(r.pbr_sampler)
+                .image_view(r.pbr_views[idx])
+                .image_layout(vk::ImageLayout::GENERAL)]
+        });
         let uniform_info = [vk::DescriptorBufferInfo::default().buffer(data_buf).offset(r.uniforms).range(UNIFORM_SIZE)];
         let tables_info = [vk::DescriptorBufferInfo::default().buffer(data_buf).offset(r.tables).range(TABLES_SIZE)];
         let vertex_infos = r.shaded.map(|staged| {
@@ -7181,7 +7731,7 @@ impl Hardware {
                 [vk::DescriptorBufferInfo::default().buffer(buf).offset(offset).range(range)]
             })
         });
-        let mut wanted: [Option<PushedBinding>; 9] = [None; 9];
+        let mut wanted: [Option<PushedBinding>; GRAPHICS_BINDINGS] = [None; GRAPHICS_BINDINGS];
         for unit in 0..3 {
             wanted[unit] = Some(PushedBinding::Image(r.views[unit], r.samplers[unit]));
         }
@@ -7197,12 +7747,15 @@ impl Hardware {
                 wanted[7] = Some(PushedBinding::Buffer(data_buf, staged[2].0, staged[2].1));
             }
         }
+        for idx in 0..3 {
+            wanted[9 + idx] = Some(PushedBinding::Image(r.pbr_views[idx], r.pbr_sampler));
+        }
         let is_push = self.push.is_push();
-        let any_changed = (0..9).any(|b| wanted[b].is_some() && self.pushed_descriptors[b] != wanted[b]);
-        let mut writes = [vk::WriteDescriptorSet::default(); 9];
+        let any_changed = (0..GRAPHICS_BINDINGS).any(|b| wanted[b].is_some() && self.pushed_descriptors[b] != wanted[b]);
+        let mut writes = [vk::WriteDescriptorSet::default(); GRAPHICS_BINDINGS];
         let mut count = 0usize;
         if any_changed {
-            for b in 0..9 {
+            for b in 0..GRAPHICS_BINDINGS {
                 let Some(binding) = wanted[b] else { continue };
                 if is_push && self.pushed_descriptors[b] == Some(binding) {
                     continue;
@@ -7228,6 +7781,10 @@ impl Hardware {
                         .dst_binding(8)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(&vertex_infos.as_ref().unwrap()[1]),
+                    9..=11 => vk::WriteDescriptorSet::default()
+                        .dst_binding(b as u32)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&pbr_image_infos[b - 9]),
                     _ => unreachable!(),
                 };
                 count += 1;
@@ -7342,12 +7899,12 @@ impl Hardware {
                     self.set_layout,
                     writes,
                 ) {
-                    self.pushed_descriptors = [None; 9];
+                    self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
                     log::error!("failed to bind graphics descriptors: {error}");
                     return;
                 }
                 if is_push {
-                    for b in 0..9 {
+                    for b in 0..GRAPHICS_BINDINGS {
                         if wanted[b].is_some() {
                             self.pushed_descriptors[b] = wanted[b];
                         }
@@ -7445,6 +8002,7 @@ impl Hardware {
         self.replay_placed_pending = None;
         self.twins = false;
         self.last_target = None;
+        self.post_fx.clear_shadow_frame_all();
         self.reset_all_replay_slots();
         for surface in &mut self.surfaces {
             surface.untwin();
@@ -7641,6 +8199,20 @@ impl Hardware {
                     false
                 }
             };
+        let is_top_3d_source = !t.output_tiled && Self::is_top_3d_surface(&self.surfaces[source]);
+        if is_top_3d_source && !self.surfaces[source].post_fx_applied && self.surfaces[source].depth_3d_draws >= 6 {
+            if let Err(error) = self.apply_post_fx_surface(source, false, "display_transfer") {
+                log::error!("3D post-fx failed: {error}");
+            }
+            if twinned {
+                if let Err(error) = self.apply_post_fx_surface(source, true, "display_transfer_twin") {
+                    log::error!("3D post-fx (twin) failed: {error}");
+                }
+            }
+        }
+        if is_top_3d_source {
+            self.post_fx.clear_shadow_frame_for_next_frame();
+        }
         let views = (self.surfaces[source].image.view, self.surfaces[target].image.view);
         let size = (t.copy.0 * s_scale, t.copy.1 * s_scale);
         // a plain copy, rows turned over or not, as a blit, which the GPU's
@@ -7698,6 +8270,10 @@ impl Hardware {
             if make_upright {
                 slot.has_upright = true;
             }
+        }
+        if is_top_3d_source {
+            self.surfaces[source].post_fx_applied = false;
+            self.surfaces[source].depth_3d_draws = 0;
         }
         self.surfaces[target].changed();
         self.surfaces[target].guard_writes(memory);
@@ -7844,7 +8420,7 @@ impl Hardware {
         // layout made for storage
         unsafe {
             self.last_draw_state = None;
-            self.pushed_descriptors = [None; 9];
+            self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
@@ -8217,7 +8793,7 @@ impl Hardware {
             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
             self.barrier();
             self.last_draw_state = None;
-            self.pushed_descriptors = [None; 9];
+            self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -8309,7 +8885,7 @@ impl Hardware {
         // only once this batch is done
         unsafe {
             self.last_draw_state = None;
-            self.pushed_descriptors = [None; 9];
+            self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -8378,7 +8954,7 @@ impl Hardware {
         // submission, behind a barrier of its own
         unsafe {
             self.last_draw_state = None;
-            self.pushed_descriptors = [None; 9];
+            self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
             self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -8802,7 +9378,7 @@ impl Hardware {
         if !self.replaced_by_view.is_empty() {
             for op in ops {
                 if let ReplayOp::Draw { recorded, .. } = op {
-                    for view in recorded.views {
+                    for view in recorded.views.into_iter().chain(recorded.pbr_views) {
                         if let Some(&hash) = self.replaced_by_view.get(&view) {
                             if let Some(replaced) = self.replaced.get_mut(&hash) {
                                 replaced.used = self.batch;
@@ -9161,6 +9737,12 @@ impl Hardware {
                         self.upright_image(*target, true)?;
                     }
                 }
+                ReplayOp::PostFx { color, depth, depth_map, reversed_depth } => {
+                    close_pass(self, &mut into);
+                    if let Err(error) = self.run_post_fx_explicit(*color, *depth, *depth_map, *reversed_depth, true, "replay") {
+                        log::error!("3D post-fx (replay) failed: {error}");
+                    }
+                }
             }
         }
         close_pass(self, &mut into);
@@ -9508,6 +10090,9 @@ impl Hardware {
             return Ok(());
         }
         self.end_rendering();
+        if !self.replaying {
+            self.flush_shadow_map_before_submit();
+        }
         if self.replay_mode && !self.replaying && self.replay_slots[self.replay_build].batch_dirty {
             self.replay_flush_ring_copy()?;
         }
@@ -9560,6 +10145,7 @@ impl Hardware {
         self.programs.clear();
         self.uniforms.at = None;
         self.shading.at = None;
+        self.post_fx.clear_shadow_casters();
         self.batch += 1;
 
         // textures nobody drew with for a while go, long after the GPU
@@ -9574,7 +10160,7 @@ impl Hardware {
                 for op in &slot.ops {
                     match op {
                         ReplayOp::Draw { recorded, .. } => {
-                            for view in recorded.views {
+                            for view in recorded.views.into_iter().chain(recorded.pbr_views) {
                                 if view != vk::ImageView::null() {
                                     pinned_views.push(view);
                                 }
@@ -9654,7 +10240,7 @@ impl Hardware {
     fn pinned_replaced_views(&self) -> HashSet<vk::ImageView> {
         let mut pinned = HashSet::new();
         for draw in &self.twin_draws {
-            for view in draw.views {
+            for view in draw.views.into_iter().chain(draw.pbr_views) {
                 if self.replaced_by_view.contains_key(&view) {
                     pinned.insert(view);
                 }
@@ -9663,7 +10249,7 @@ impl Hardware {
         for slot in &self.replay_slots {
             for op in &slot.ops {
                 if let ReplayOp::Draw { recorded, .. } = op {
-                    for view in recorded.views {
+                    for view in recorded.views.into_iter().chain(recorded.pbr_views) {
                         if self.replaced_by_view.contains_key(&view) {
                             pinned.insert(view);
                         }
@@ -10226,7 +10812,7 @@ impl Hardware {
                 // `readback` is sized to hold all surfaces at their aligned offsets.
                 unsafe {
                     self.last_draw_state = None;
-                    self.pushed_descriptors = [None; 9];
+                    self.pushed_descriptors = [None; GRAPHICS_BINDINGS];
                     self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
                     self.push.push_or_bind(&self.device, self.commands, vk::PipelineBindPoint::COMPUTE, layout, set_layout, &writes)?;
                     self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
@@ -10543,6 +11129,7 @@ impl Drop for Hardware {
                 self.device.destroy_descriptor_set_layout(compute.set_layout, None);
                 self.device.destroy_shader_module(compute.shader, None);
             }
+            self.destroy_post_fx();
             if let Some(samples) = &self.samples {
                 self.device.destroy_buffer(samples.buffer, None);
                 self.device.free_memory(samples.memory, None);
@@ -10560,6 +11147,10 @@ impl Drop for Hardware {
             self.device.destroy_shader_module(self.fragment_shader, None);
             self.device.destroy_shader_module(self.depth_fragment_shader, None);
             self.device.destroy_shader_module(self.shade_shader, None);
+            if let Some([tcs, tes]) = self.tess_shaders {
+                self.device.destroy_shader_module(tcs, None);
+                self.device.destroy_shader_module(tes, None);
+            }
             for &module in self.modules.values() {
                 self.device.destroy_shader_module(module, None);
             }
@@ -10866,10 +11457,13 @@ pub(crate) fn render_device(
     log::info!("depth ranges past 0..1 in the viewport: {unrestricted_depth}");
     let logic_ops = supported.logic_op == vk::TRUE;
     let has_aniso = supported.sampler_anisotropy == vk::TRUE;
+    let tessellation_shader = supported.tessellation_shader == vk::TRUE
+        && std::env::var_os("ZAKURO_NO_TESSELLATION").is_none();
     let max_anisotropy = if has_aniso { properties.limits.max_sampler_anisotropy } else { 1.0 };
     log::info!(
-        "device features: geometry shaders {}, shader clip distance {}, max anisotropy {:.0}x",
+        "device features: geometry shaders {}, tessellation {}, shader clip distance {}, max anisotropy {:.0}x",
         supported.geometry_shader == vk::TRUE,
+        tessellation_shader,
         supported.shader_clip_distance == vk::TRUE,
         max_anisotropy
     );
@@ -10898,6 +11492,7 @@ pub(crate) fn render_device(
         .depth_clamp(true)
         .logic_op(logic_ops)
         .sampler_anisotropy(has_aniso)
+        .tessellation_shader(tessellation_shader)
         .pipeline_statistics_query(statistics);
 
     let mut cache_control = !use_compat_khr;
@@ -11002,6 +11597,7 @@ pub(crate) fn render_device(
         cache_control,
         use_push_descriptor,
         fifo_latest_ready: fifo_latest_ready_ext.is_some(),
+        tessellation_shader,
     })
 }
 
@@ -11130,12 +11726,13 @@ mod tests {
         fragment[3] = 0xDEAD_BEEF;
         fragment[29] = 7;
         let keys = [
-            super::PipelineKey { blend: Some(0x0123_4567), logic_op: None, mask: 0xF, depth: true, vertex: super::VertexStage::Placed, fragment },
+            super::PipelineKey { blend: Some(0x0123_4567), logic_op: None, mask: 0xF, depth: true, tess: false, vertex: super::VertexStage::Placed, fragment },
             super::PipelineKey {
                 blend: None,
                 logic_op: Some(crate::blend::LogicOp::Xor),
                 mask: 0x7,
                 depth: false,
+                tess: true,
                 vertex: super::VertexStage::Interpreted,
                 fragment,
             },
@@ -11162,7 +11759,7 @@ mod tests {
         assert_eq!(super::read_translations(&programs), vec![(program, "void main() {}".to_owned(), vec![0x0723_0203, 7, 9])]);
         let mut fragment = [0; super::FRAGMENT_CONSTANTS];
         fragment[31] = 5;
-        let key = super::PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: true, vertex: super::VertexStage::Interpreted, fragment };
+        let key = super::PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: true, tess: false, vertex: super::VertexStage::Interpreted, fragment };
         let record: Vec<u8> = super::key_bytes_as(&key, 2).into_iter().chain(super::program_key_bytes(&program)).collect();
         std::fs::write(super::translated_keys_path(&cache), [record.clone(), record].concat()).unwrap();
         assert_eq!(super::read_translated_keys(&cache), vec![(key, program)], "each once, as written");
@@ -11244,6 +11841,10 @@ mod tests {
                 overdrawn_epoch: 0,
                 overdrawn_rows: None,
                 overdrawn_pair: None,
+                depth_3d_draws: 0,
+                paired_depth: None,
+                depth_clear_value: 1.0,
+                post_fx_applied: false,
             };
             let (size, bpp, row) = (surface.size() as usize, kind.bytes() as usize, surface.row_bytes() as usize);
             // the bytes the shadow stands for, none before the first upload
@@ -11323,7 +11924,7 @@ mod tests {
             // whether the draw is lit
             fragment[26] &= 1;
             for vertex in [VertexStage::Placed, VertexStage::Interpreted] {
-                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment };
+                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, tess: false, vertex, fragment };
                 // as pipeline_for asks for it
                 assert!(made.contains(&PipelineKey { fragment: generic(&key.fragment), ..key }));
             }
@@ -11418,14 +12019,14 @@ mod tests {
         let libs = libraries.clone();
         let gate = entered.clone();
         let panicker = std::thread::spawn(move || {
-            let _ = libs.part(Part::Input(false), true, || {
+            let _ = libs.part(Part::Input(false, false), true, || {
                 gate.wait();
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 panic!("simulated compile panic");
             });
         });
         entered.wait();
-        let got = libraries.part(Part::Input(false), true, || Ok(vk::Pipeline::null()));
+        let got = libraries.part(Part::Input(false, false), true, || Ok(vk::Pipeline::null()));
         assert_eq!(got, Ok(vk::Pipeline::null()));
         assert!(panicker.join().is_err());
     }
@@ -11680,6 +12281,8 @@ mod tests {
             logic_op: None,
             views: [pinned_view, hw.blank.view, hw.blank.view],
             samplers: [hw.default_sampler; 3],
+            pbr_views: [hw.blank.view; 3],
+            pbr_sampler: hw.default_sampler,
             uniforms: 0,
             tables: 0,
             shaded: None,

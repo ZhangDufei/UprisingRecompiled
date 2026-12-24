@@ -1,0 +1,70 @@
+#version 450
+
+// Separable 9-tap depth-aware bilateral denoiser for half-res SSGI colored bounce light.
+// Uses a 2-texel stride so 48-sample IGN dithering melts into smooth indirect radiance
+// while respecting perceptual log-depth silhouettes from `ao_raw.g`.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D ssgi_in;
+layout(set = 0, binding = 1) uniform texture2D ao_depth_in;
+layout(set = 0, binding = 2) uniform sampler samp_nearest;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D ssgi_out;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    // (1, 0) for horizontal pass, (0, 1) for vertical pass
+    ivec2 axis;
+} p;
+
+const float WEIGHTS[5] = float[5](0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.size.x || gid.y >= p.size.y) {
+        return;
+    }
+
+    vec2 texel = 1.0 / vec2(p.size);
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.size);
+    vec4 guide_c = textureLod(sampler2D(ao_depth_in, samp_nearest), uv, 0.0);
+    vec4 center = textureLod(sampler2D(ssgi_in, samp_nearest), uv, 0.0);
+
+    // Sky pixels emit zero indirect bounce
+    if (guide_c.a > 0.5) {
+        imageStore(ssgi_out, gid, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float center_u = guide_c.g;
+    vec4 gi_sum = center * WEIGHTS[0];
+    float w_sum = WEIGHTS[0];
+
+    // Depth-edge preserving sigma: smooths indirect color cleanly across curved floors/walls
+    // without bleeding background wall color onto Pit's foreground silhouette.
+    const float inv_sigma_sq = 1.0 / (0.026 * 0.026);
+    const float stride = 2.0;
+
+    for (int i = 1; i <= 4; ++i) {
+        vec2 off = vec2(p.axis) * (float(i) * stride * texel);
+
+        vec2 uv1 = clamp(uv + off, texel * 0.5, vec2(1.0) - texel * 0.5);
+        vec4 g1 = textureLod(sampler2D(ao_depth_in, samp_nearest), uv1, 0.0);
+        vec4 s1 = textureLod(sampler2D(ssgi_in, samp_nearest), uv1, 0.0);
+        float du1 = g1.g - center_u;
+        float w1 = WEIGHTS[i] * exp(-du1 * du1 * inv_sigma_sq) * (1.0 - g1.a);
+        gi_sum += s1 * w1;
+        w_sum += w1;
+
+        vec2 uv2 = clamp(uv - off, texel * 0.5, vec2(1.0) - texel * 0.5);
+        vec4 g2 = textureLod(sampler2D(ao_depth_in, samp_nearest), uv2, 0.0);
+        vec4 s2 = textureLod(sampler2D(ssgi_in, samp_nearest), uv2, 0.0);
+        float du2 = g2.g - center_u;
+        float w2 = WEIGHTS[i] * exp(-du2 * du2 * inv_sigma_sq) * (1.0 - g2.a);
+        gi_sum += s2 * w2;
+        w_sum += w2;
+    }
+
+    vec4 gi_clean = gi_sum / max(w_sum, 1e-4);
+    imageStore(ssgi_out, gid, gi_clean);
+}

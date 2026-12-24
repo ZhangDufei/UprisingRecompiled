@@ -445,6 +445,42 @@ impl Lighting {
         [shape, inputs]
     }
 
+    /// Returns the dominant live light in camera view space as `(dir_toward_light, diffuse_rgb)`,
+    /// preferring the brightest directional sun light (with point-light fallback for indoor rooms).
+    pub(crate) fn primary_sun(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut best_dir: Option<(f32, [f32; 3], [f32; 3])> = None;
+        let mut best_pt: Option<(f32, [f32; 3], [f32; 3])> = None;
+        for light in &self.lights[..self.light_count] {
+            let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let score = luma(light.diffuse) + 0.35 * luma(light.specular0);
+            if !score.is_finite() || score <= 0.01 {
+                continue;
+            }
+            if light.directional {
+                let d = light.direction;
+                let len2 = dot(d, d);
+                if len2.is_finite() && len2 > 0.25 {
+                    let inv = 1.0 / len2.sqrt();
+                    let u = [d[0] * inv, d[1] * inv, d[2] * inv];
+                    if best_dir.is_none_or(|(s, ..)| score > s) {
+                        best_dir = Some((score, u, light.diffuse));
+                    }
+                }
+            } else {
+                let p = light.position;
+                let len2 = dot(p, p);
+                if len2.is_finite() && len2 > 0.01 {
+                    let inv = 1.0 / len2.sqrt();
+                    let u = [p[0] * inv, p[1] * inv, p[2] * inv];
+                    if best_pt.is_none_or(|(s, ..)| score > s) {
+                        best_pt = Some((score, u, light.diffuse));
+                    }
+                }
+            }
+        }
+        best_dir.or(best_pt).map(|(_, dir, col)| (dir, col))
+    }
+
     /// the lighting as the words of the hardware renderer's uniform block,
     /// in the order its shader declares them.
     #[inline]

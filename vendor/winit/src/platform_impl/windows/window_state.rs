@@ -480,28 +480,37 @@ impl WindowFlags {
 }
 
 impl CursorFlags {
-    fn refresh_os_cursor(self, window: HWND) -> Result<(), io::Error> {
+    pub(crate) fn refresh_os_cursor(self, window: HWND) -> Result<(), io::Error> {
         let client_rect = util::WindowArea::Inner.get_rect(window)?;
 
         if util::is_focused(window) {
+            let locked_center = if self.contains(CursorFlags::GRABBED) && self.contains(CursorFlags::LOCKED) {
+                let cx = (client_rect.left + client_rect.right) / 2;
+                let cy = (client_rect.top + client_rect.bottom) / 2;
+                Some((cx, cy))
+            } else {
+                None
+            };
             let cursor_clip = match self.contains(CursorFlags::GRABBED) {
                 true => {
-                    if self.contains(CursorFlags::LOCKED) {
+                    if let Some((cx, cy)) = locked_center {
                         // Always lock to the exact center of the client area rather than
                         // wherever the cursor happened to be (which may be on a window border,
                         // titlebar, or outside the window after maximize/Alt+Tab).
-                        let cx = (client_rect.left + client_rect.right) / 2;
-                        let cy = (client_rect.top + client_rect.bottom) / 2;
-                        Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
-                    } else if self.contains(CursorFlags::HIDDEN) {
-                        // Confine the cursor to the center of the window if the cursor is hidden.
-                        // This avoids problems with the cursor activating
-                        // the taskbar if the window borders or overlaps that.
-                        let cx = (client_rect.left + client_rect.right) / 2;
-                        let cy = (client_rect.top + client_rect.bottom) / 2;
                         Some(RECT { left: cx, right: cx + 1, top: cy, bottom: cy + 1 })
                     } else {
-                        Some(client_rect)
+                        // Confined mode: inset away from the window frame / resize borders / taskbar
+                        // so touchpads and warp-to-center pointers never hit the outer frame.
+                        let w = client_rect.right - client_rect.left;
+                        let h = client_rect.bottom - client_rect.top;
+                        let inset_x = if w > 64 { 16 } else { (w / 4).max(0) };
+                        let inset_y = if h > 64 { 16 } else { (h / 4).max(0) };
+                        Some(RECT {
+                            left: client_rect.left + inset_x,
+                            right: (client_rect.right - inset_x).max(client_rect.left + inset_x + 1),
+                            top: client_rect.top + inset_y,
+                            bottom: (client_rect.bottom - inset_y).max(client_rect.top + inset_y + 1),
+                        })
                     }
                 },
                 false => None,
@@ -516,17 +525,27 @@ impl CursorFlags {
                 false => Some(active_cursor_clip),
             };
 
+            let drifted_from_center = locked_center.is_some_and(|(cx, cy)| {
+                util::get_cursor_position()
+                    .map(|p| (p.x - cx).abs() > 1 || (p.y - cy).abs() > 1)
+                    .unwrap_or(true)
+            });
+
             // We do this check because calling `set_cursor_clip` incessantly will flood the event
             // loop with `WM_MOUSEMOVE` events, and `refresh_os_cursor` is called by
             // `set_cursor_flags` which at times gets called once every iteration of the
             // eventloop.
-            if active_cursor_clip != cursor_clip.map(rect_to_tuple) {
+            if active_cursor_clip != cursor_clip.map(rect_to_tuple) || drifted_from_center {
+                if let Some((cx, cy)) = locked_center {
+                    let _ = util::set_cursor_pos_screen(cx, cy);
+                }
                 util::set_cursor_clip(cursor_clip)?;
             }
         }
 
-        let cursor_in_client =
-            self.contains(CursorFlags::IN_WINDOW) || self.contains(CursorFlags::LOCKED);
+        let cursor_in_client = self.contains(CursorFlags::IN_WINDOW)
+            || self.contains(CursorFlags::LOCKED)
+            || self.contains(CursorFlags::GRABBED);
         if cursor_in_client {
             util::set_cursor_hidden(self.contains(CursorFlags::HIDDEN));
         } else {

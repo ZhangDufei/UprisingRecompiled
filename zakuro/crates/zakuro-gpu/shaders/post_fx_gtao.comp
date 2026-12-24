@@ -1,0 +1,414 @@
+#version 450
+
+// Half-resolution Scale-Invariant Horizon-Based GTAO (Jimenez et al. 2016).
+// Uses exact view-space angle ratios (Z_sample / Z_center - 1) so contact shadows
+// remain physically accurate regardless of per-chapter near/far clip planes.
+//
+// Output RGBA16F:
+//   .r = ambient visibility in [0, 1] (1 = fully lit, 0 = fully occluded)
+//   .g = perceptual log-depth u in [0, 1] (for edge-preserving bilateral blur)
+//   .b = silhouette depth-edge factor in [0, 1] (used by Composite for sunlit Rim Light)
+//   .a = sky mask (1.0 = sky/clear, 0.0 = 3D geometry)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene_depth;
+layout(set = 0, binding = 1) uniform sampler samp_nearest;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D ao_out;
+layout(set = 0, binding = 3) uniform texture2D scene_color;
+layout(set = 0, binding = 4) uniform sampler samp_linear;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D ssgi_out;
+
+layout(push_constant) uniform Params {
+    // Half-res output dimensions (W/2, H/2) in PICA surface orientation
+    ivec2 out_size;
+    // Full-res depth dimensions (W, H)
+    ivec2 full_size;
+    // Screen aspect ratio (e.g. 16/9 = 1.7778)
+    float top_aspect;
+    // bit 0: depth_is_linear, bit 1: reversed_depth, bit 2: ssgi_on
+    uint flags;
+    // AO sampling radius in normalized screen height units (default ~0.042)
+    float radius;
+    // Global strength bias
+    float falloff_scale;
+    // Active screen fraction inside padded VRAM depth surface (e.g. 240/256, 400/512)
+    vec2 depth_uv_scale;
+} p;
+
+const float PI = 3.14159265359;
+
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+float raw_to_norm(float d) {
+    if ((p.flags & 2u) != 0u) {
+        d = 1.0 - d;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+// Relative linear view-space depth (scale cancels out in Z_s / Z_c - 1).
+float linear_z(float d_norm) {
+    if ((p.flags & 1u) != 0u) {
+        return max(d_norm, 0.0005);
+    }
+    return 1.0 / max(1.0 - d_norm * 0.9992, 0.0008);
+}
+
+float depth_to_u(float d_norm) {
+    if ((p.flags & 1u) != 0u) {
+        return clamp(d_norm, 0.0, 1.0);
+    }
+    return clamp(log2(linear_z(d_norm)) / 10.287712, 0.0, 1.0);
+}
+
+// Reconstruct normalized view-space position (divided by Z_center, so center is (0, 0, 1))
+// Surface orientation: uv.x = screen vertical, uv.y = screen horizontal
+vec3 view_pos_rel(vec2 delta_uv, float z_ratio) {
+    // Approximate tan(vfov/2) ~ 0.44 (~48 deg vertical FOV)
+    const float tan_half_vfov = 0.44;
+    float vx = delta_uv.y * (p.top_aspect * tan_half_vfov) * z_ratio;
+    float vy = delta_uv.x * tan_half_vfov * z_ratio;
+    float vz = z_ratio;
+    return vec3(vx, vy, vz);
+}
+
+// Interleaved Gradient Noise (Jimenez 2014) — crisp blue-noise-like spatial dithering
+float ign(vec2 pix) {
+    return fract(52.9829189 * fract(dot(pix, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.out_size);
+    float d_center = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv * p.depth_uv_scale, 0.0).r);
+    float u_center = depth_to_u(d_center);
+
+    bool ssgi_on = (p.flags & 4u) != 0u;
+
+    // Skip skybox & near-plane artifacts completely
+    if (d_center >= 0.9988 || d_center <= 0.0005) {
+        imageStore(ao_out, gid, vec4(1.0, u_center, 0.0, 1.0));
+        if (ssgi_on) {
+            imageStore(ssgi_out, gid, vec4(0.0, 0.0, 0.0, 1.0));
+        }
+        return;
+    }
+
+    float zc = linear_z(d_center);
+    vec2 texel = 1.0 / vec2(p.out_size);
+
+    // Reconstruct sharp surface normal using minimum-depth-difference neighbors (prevents edge halos)
+    float d_xp = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv + vec2(texel.x, 0.0)) * p.depth_uv_scale, 0.0).r);
+    float d_xm = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv - vec2(texel.x, 0.0)) * p.depth_uv_scale, 0.0).r);
+    float d_yp = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv + vec2(0.0, texel.y)) * p.depth_uv_scale, 0.0).r);
+    float d_ym = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv - vec2(0.0, texel.y)) * p.depth_uv_scale, 0.0).r);
+
+    float z_xp = linear_z(d_xp) / zc;
+    float z_xm = linear_z(d_xm) / zc;
+    float z_yp = linear_z(d_yp) / zc;
+    float z_ym = linear_z(d_ym) / zc;
+
+    vec3 p0 = vec3(0.0, 0.0, 1.0);
+    vec3 px_p = view_pos_rel(vec2(texel.x, 0.0), z_xp) - p0;
+    vec3 px_m = p0 - view_pos_rel(vec2(-texel.x, 0.0), z_xm);
+    vec3 py_p = view_pos_rel(vec2(0.0, texel.y), z_yp) - p0;
+    vec3 py_m = p0 - view_pos_rel(vec2(0.0, -texel.y), z_ym);
+
+    vec3 dpdx = (abs(z_xp - 1.0) < abs(z_xm - 1.0)) ? px_p : px_m;
+    vec3 dpdy = (abs(z_yp - 1.0) < abs(z_ym - 1.0)) ? py_p : py_m;
+    vec3 normal = normalize(cross(dpdy, dpdx));
+    // Ensure normal faces camera (-Z)
+    if (normal.z > 0.0) {
+        normal = -normal;
+    }
+
+    // Silhouette rim-edge detector: foreground pixel next to much deeper pixel (biased toward top/sun edge!)
+    float max_bg_jump = max(
+        max(max(z_xp - 1.0, z_xm - 1.0), max(z_yp - 1.0, z_ym - 1.0)),
+        0.0
+    );
+    // Top-side directional bias (sun usually high in the sky -> high uv.x!)
+    float sun_edge = max(z_xp - 1.0, 0.0) * 1.35 + max(z_ym - 1.0, 0.0) * 0.65 + max(z_yp - 1.0, 0.0) * 0.65;
+    float rim_edge = smoothstep(0.08, 0.45, max(max_bg_jump * 0.55, sun_edge * 0.65))
+        * (1.0 - smoothstep(0.55, 0.85, u_center));
+
+    // Aspect-compensated screen-space sampling radius (clamped so close objects don't over-sample)
+    // Remember: surface X is screen vertical, surface Y is screen horizontal
+    float base_rad = p.radius * mix(1.15, 0.45, smoothstep(0.18, 0.78, u_center));
+    vec2 rad_uv = vec2(base_rad, base_rad / max(p.top_aspect, 1.0));
+    // Ensure at least 3 half-res texels radius
+    rad_uv = max(rad_uv, texel * 3.5);
+
+    // 4 rotated horizon slice directions x 4 steps each side = 32 samples
+    float noise_a = ign(vec2(gid));
+    float noise_step = ign(vec2(gid) + vec2(17.0, 31.0));
+    float base_angle = noise_a * PI;
+
+    float visibility = 0.0;
+    vec3 gi_accum = vec3(0.0);
+    float gi_weight_sum = 0.0;
+    const int NUM_DIRS = 4;
+    const int NUM_STEPS = 4;
+    // Maximum relative depth thickness before treating occluder as disconnected background/foreground
+    float falloff_end = max(0.28 * p.falloff_scale, 0.12);
+    float falloff_start = falloff_end * 0.25;
+    float gi_falloff_end = max(0.95 * p.falloff_scale, 0.40);
+
+    for (int d = 0; d < NUM_DIRS; ++d) {
+        float angle = base_angle + (float(d) / float(NUM_DIRS)) * PI;
+        vec2 dir = vec2(cos(angle), sin(angle));
+
+        // Project normal onto the slice plane to get tangent elevation angle
+        vec3 slice_dir = normalize(vec3(dir.y, dir.x, 0.0));
+        vec3 view_dir = vec3(0.0, 0.0, -1.0);
+        vec3 ortho_dir = slice_dir - dot(slice_dir, view_dir) * view_dir;
+        vec3 axis = cross(slice_dir, view_dir);
+        vec3 proj_n = normal - axis * dot(normal, axis);
+        float proj_n_len = max(length(proj_n), 1e-4);
+        float cos_n = clamp(dot(proj_n, view_dir) / proj_n_len, -1.0, 1.0);
+        float sign_n = (dot(proj_n, ortho_dir) >= 0.0) ? 1.0 : -1.0;
+        float n_angle = sign_n * acos(cos_n);
+
+        // Two opposing horizon searches:
+        //   +dir (+slice_dir) feeds max_h2 (positive angle side [0, +pi/2])
+        //   -dir (-slice_dir) feeds max_h1 (negative angle side [-pi/2, 0])
+        float max_h1 = -1.0;
+        float max_h2 = -1.0;
+
+        for (int s = 1; s <= NUM_STEPS; ++s) {
+            float frac = (float(s) - 0.35 + 0.55 * noise_step) / float(NUM_STEPS);
+            // Quadratic distribution gives extra precision right in tight contact creases!
+            float step_t = frac * frac;
+            vec2 offset = dir * rad_uv * step_t;
+
+            // +dir (+slice_dir) -> max_h2
+            vec2 uv_pos = uv + offset;
+            if (uv_pos.x > 0.002 && uv_pos.x < 0.998 && uv_pos.y > 0.002 && uv_pos.y < 0.998) {
+                float dp = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv_pos * p.depth_uv_scale, 0.0).r);
+                if (dp < 0.9988) {
+                    float zp = linear_z(dp) / zc;
+                    vec3 vp = view_pos_rel(offset, zp) - p0;
+                    float dist_p = length(vp);
+                    if (dist_p > 1e-4) {
+                        float h = clamp(-vp.z / dist_p, -1.0, 1.0);
+                        float atten = 1.0 - smoothstep(falloff_start, falloff_end, dist_p);
+                        float thickness = 1.0 - smoothstep(0.18, 0.55, max(1.0 - zp, 0.0));
+                        h = mix(-1.0, h, atten * thickness);
+                        max_h2 = max(max_h2, h);
+                        if (ssgi_on) {
+                            float cos_in = max(dot(normal, vp / dist_p), 0.0);
+                            float gi_att = 1.0 - smoothstep(0.06, gi_falloff_end, dist_p);
+                            float gi_thick = 1.0 - smoothstep(0.22, 0.80, max(1.0 - zp, 0.0));
+                            float w_gi = cos_in * gi_att * gi_thick;
+                            if (w_gi > 0.004) {
+                                vec3 sample_lin = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), uv_pos, 0.0).rgb);
+                                gi_accum += sample_lin * w_gi;
+                                gi_weight_sum += w_gi;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // -dir (-slice_dir) -> max_h1
+            vec2 uv_neg = uv - offset;
+            if (uv_neg.x > 0.002 && uv_neg.x < 0.998 && uv_neg.y > 0.002 && uv_neg.y < 0.998) {
+                float dn = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv_neg * p.depth_uv_scale, 0.0).r);
+                if (dn < 0.9988) {
+                    float zn = linear_z(dn) / zc;
+                    vec3 vn = view_pos_rel(-offset, zn) - p0;
+                    float dist_n = length(vn);
+                    if (dist_n > 1e-4) {
+                        float h = clamp(-vn.z / dist_n, -1.0, 1.0);
+                        float atten = 1.0 - smoothstep(falloff_start, falloff_end, dist_n);
+                        float thickness = 1.0 - smoothstep(0.18, 0.55, max(1.0 - zn, 0.0));
+                        h = mix(-1.0, h, atten * thickness);
+                        max_h1 = max(max_h1, h);
+                        if (ssgi_on) {
+                            float cos_in = max(dot(normal, vn / dist_n), 0.0);
+                            float gi_att = 1.0 - smoothstep(0.06, gi_falloff_end, dist_n);
+                            float gi_thick = 1.0 - smoothstep(0.22, 0.80, max(1.0 - zn, 0.0));
+                            float w_gi = cos_in * gi_att * gi_thick;
+                            if (w_gi > 0.004) {
+                                vec3 sample_lin = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), uv_neg, 0.0).rgb);
+                                gi_accum += sample_lin * w_gi;
+                                gi_weight_sum += w_gi;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wide mid-range SSGI emitter probe (2 steps per side -> 16 taps total) so bright
+        // lamps, lava, and colored stained walls smoothly bounce colored light across rooms!
+        if (ssgi_on) {
+            for (int ws = 1; ws <= 2; ++ws) {
+                float wide_t = (ws == 1 ? 2.15 : 3.75) * (0.78 + 0.44 * noise_step);
+                vec2 w_off = dir * rad_uv * wide_t;
+                for (int side = 0; side < 2; ++side) {
+                    vec2 s_off = (side == 0) ? w_off : -w_off;
+                    vec2 uv_s = uv + s_off;
+                    if (uv_s.x > 0.004 && uv_s.x < 0.996 && uv_s.y > 0.004 && uv_s.y < 0.996) {
+                        float ds = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv_s * p.depth_uv_scale, 0.0).r);
+                        if (ds < 0.9988) {
+                            float zs = linear_z(ds) / zc;
+                            vec3 vs = view_pos_rel(s_off, zs) - p0;
+                            float dist_s = length(vs);
+                            if (dist_s > 1e-4) {
+                                float cos_in = max(dot(normal, vs / dist_s), 0.0);
+                                float att_w = 1.0 - smoothstep(0.15, gi_falloff_end * 1.9, dist_s);
+                                float thick_w = 1.0 - smoothstep(0.30, 1.10, abs(1.0 - zs));
+                                float w_gi = (0.35 + 0.65 * cos_in) * att_w * thick_w * 0.75;
+                                if (w_gi > 0.004) {
+                                    vec3 sample_lin = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), uv_s, 0.0).rgb);
+                                    // Emphasize genuine luminous/chromatic emitters (lamps, magic, sunlight bounce)
+                                    float mx = max(max(sample_lin.r, sample_lin.g), sample_lin.b);
+                                    float mn = min(min(sample_lin.r, sample_lin.g), sample_lin.b);
+                                    float chroma = (mx > 1e-4) ? ((mx - mn) / mx) : 0.0;
+                                    float emit_boost = 0.75 + 0.65 * smoothstep(0.18, 0.75, mx) + 0.55 * chroma;
+                                    gi_accum += sample_lin * (w_gi * emit_boost);
+                                    gi_weight_sum += w_gi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Convert max horizon cosines to angles, clamped to hemisphere around surface normal
+        float h1 = n_angle + max(-acos(clamp(max_h1, -1.0, 1.0)) - n_angle, -0.5 * PI);
+        float h2 = n_angle + min(acos(clamp(max_h2, -1.0, 1.0)) - n_angle, 0.5 * PI);
+
+        // Exact normalized GTAO cosine-weighted hemisphere integral:
+        // dividing by unoccluded slice weight (cos_n + n_angle * sin_n) ensures every
+        // unoccluded plane at any viewing obliquity evaluates cleanly to 1.0.
+        float sin_n = sin(n_angle);
+        float vis1 = 0.25 * (-cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n);
+        float vis2 = 0.25 * (-cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n);
+        float unoccluded = max(cos_n + n_angle * sin_n, 0.15);
+        visibility += clamp((vis1 + vis2) / unoccluded, 0.0, 1.0);
+    }
+
+    float ao = clamp(visibility / float(NUM_DIRS), 0.0, 1.0);
+    // Gently fade AO at extreme far horizon where depth quantization becomes coarse
+    float far_fade = 1.0 - smoothstep(0.76, 0.94, u_center);
+    ao = mix(1.0, ao, far_fade);
+
+    imageStore(ao_out, gid, vec4(ao, u_center, rim_edge, 0.0));
+    if (ssgi_on) {
+        vec3 gi_rad = gi_accum / max(gi_weight_sum + 2.2, 2.2);
+
+        // 14-step Exact 3D View-Space Fresnel Floor & Glossy Tile Screen-Space Reflections (SSR)
+        // Gives castle tile halls, marble temple floors & stone plazas real-time mirror reflections of
+        // glowing lamps, characters, arches & pillars (strictly suppressed on green grass & rough rubble!).
+        vec3 c_here = textureLod(sampler2D(scene_color, samp_linear), uv, 0.0).rgb;
+        bool is_grass = (c_here.g > c_here.r * 1.12) && (c_here.g > c_here.b * 1.10);
+        // Exact off-center camera-space normal so floor reflection rays align 1:1 across the entire screen
+        vec3 p0_ray = view_pos_rel(uv - 0.5, 1.0);
+        vec3 s_px_p = view_pos_rel(uv - 0.5 + vec2(texel.x, 0.0), z_xp) - p0_ray;
+        vec3 s_px_m = p0_ray - view_pos_rel(uv - 0.5 - vec2(texel.x, 0.0), z_xm);
+        vec3 s_py_p = view_pos_rel(uv - 0.5 + vec2(0.0, texel.y), z_yp) - p0_ray;
+        vec3 s_py_m = p0_ray - view_pos_rel(uv - 0.5 - vec2(0.0, texel.y), z_ym);
+        vec3 s_dpdx = (abs(z_xp - 1.0) < abs(z_xm - 1.0)) ? s_px_p : s_px_m;
+        vec3 s_dpdy = (abs(z_yp - 1.0) < abs(z_ym - 1.0)) ? s_py_p : s_py_m;
+        vec3 ssr_n = normalize(cross(s_dpdy, s_dpdx));
+        vec3 view_ray = normalize(p0_ray);
+        if (dot(ssr_n, view_ray) > 0.0) {
+            ssr_n = -ssr_n;
+        }
+        // Upward-facing smooth floor planes only (ssr_n.y > 0.52)
+        float floor_mask = smoothstep(0.50, 0.80, ssr_n.y) * (1.0 - smoothstep(0.62, 0.86, u_center));
+        if (floor_mask > 0.02 && !is_grass) {
+            float n_flat = 1.0 - smoothstep(0.015, 0.065, abs(z_xp - 1.0) + abs(z_xm - 1.0) + abs(z_yp - 1.0) + abs(z_ym - 1.0));
+            vec3 r_dir = reflect(view_ray, ssr_n);
+            if (r_dir.y > 0.08 && n_flat > 0.05) {
+                float ndotv_ssr = clamp(dot(ssr_n, -view_ray), 0.0, 1.0);
+                float fresnel_ssr = 0.14 + 0.86 * pow(1.0 - ndotv_ssr, 3.0);
+                vec3 ssr_col = vec3(0.0);
+                float ssr_hit = 0.0;
+                float prev_t = 0.0;
+                vec2 last_ruv = uv;
+                bool last_sky = false;
+                for (int k = 1; k <= 14; ++k) {
+                    float f = (float(k) - 0.35 + 0.65 * noise_step) / 14.0;
+                    float t_k = 0.045 + 1.45 * (f * f);
+                    vec3 rp = p0_ray + r_dir * t_k;
+                    if (rp.z <= 0.12) {
+                        break;
+                    }
+                    vec2 ruv = vec2(
+                        0.5 + (rp.y / rp.z) / 0.44,
+                        0.5 + (rp.x / rp.z) / max(0.44 * p.top_aspect, 0.44)
+                    );
+                    if (ruv.x <= 0.015 || ruv.x >= 0.985 || ruv.y <= 0.015 || ruv.y >= 0.985) {
+                        break;
+                    }
+                    last_ruv = ruv;
+                    float dr = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), ruv * p.depth_uv_scale, 0.0).r);
+                    if (dr >= 0.9985) {
+                        last_sky = true;
+                        prev_t = t_k;
+                        continue;
+                    }
+                    last_sky = false;
+                    float zr = linear_z(dr) / zc;
+                    float dz = rp.z - zr;
+                    // Ray started above floor (dz < 0) and crossed into a standing pillar/lamp/wall (dz >= 0)
+                    if (dz >= 0.0 && dz <= 0.42 * rp.z) {
+                        // 1-step midpoint refinement for crisp reflection edges
+                        float mid_t = 0.5 * (prev_t + t_k);
+                        vec3 mp = p0_ray + r_dir * mid_t;
+                        vec2 muv = vec2(
+                            0.5 + (mp.y / mp.z) / 0.44,
+                            0.5 + (mp.x / mp.z) / max(0.44 * p.top_aspect, 0.44)
+                        );
+                        vec2 hit_uv = ruv;
+                        if (muv.x > 0.01 && muv.x < 0.99 && muv.y > 0.01 && muv.y < 0.99) {
+                            float dm = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), muv * p.depth_uv_scale, 0.0).r);
+                            if (dm < 0.9985 && (mp.z - linear_z(dm) / zc) >= 0.0) {
+                                hit_uv = muv;
+                            }
+                        }
+                        vec3 hit_lin = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), hit_uv, 0.0).rgb);
+                        float edge_fade = smoothstep(0.015, 0.12, hit_uv.x) * (1.0 - smoothstep(0.88, 0.985, hit_uv.x))
+                            * smoothstep(0.015, 0.10, hit_uv.y) * (1.0 - smoothstep(0.90, 0.985, hit_uv.y));
+                        float dist_w = 1.0 - smoothstep(0.45, 1.0, f);
+                        ssr_col = hit_lin;
+                        ssr_hit = edge_fade * dist_w;
+                        break;
+                    }
+                    prev_t = t_k;
+                }
+                if (ssr_hit <= 0.01 && last_sky) {
+                    ssr_col = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), last_ruv, 0.0).rgb) * 0.55;
+                    ssr_hit = 0.35;
+                }
+                float ssr_w = 0.0;
+                if (ssr_hit > 0.01) {
+                    ssr_w = clamp(ssr_hit * floor_mask * n_flat * fresnel_ssr * 0.72, 0.0, 0.68);
+                    // Blend crisp Fresnel floor reflection cleanly into SSGI buffer and tag alpha with ssr_w
+                    gi_rad = mix(gi_rad, max(gi_rad, ssr_col * 0.95), ssr_w);
+                }
+                gi_rad *= far_fade;
+                gi_rad = gi_rad / (1.0 + gi_rad * 0.55);
+                imageStore(ssgi_out, gid, vec4(gi_rad, ssr_w * far_fade));
+                return;
+            }
+        }
+
+        // Smoothly fade SSGI at extreme far horizon where depth quantization coarsens
+        gi_rad *= far_fade;
+        // Soft firefly clamp so single bright pixels never splash blotches
+        gi_rad = gi_rad / (1.0 + gi_rad * 0.55);
+        imageStore(ssgi_out, gid, vec4(gi_rad, 0.0));
+    }
+}

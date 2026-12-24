@@ -1029,6 +1029,12 @@ unsafe fn gain_active_focus(window: HWND, userdata: &WindowData) {
     use crate::event::WindowEvent::Focused;
 
     update_modifiers(window, userdata);
+    {
+        let w = userdata.window_state_lock();
+        if w.mouse.cursor_flags().contains(CursorFlags::GRABBED) {
+            let _ = w.mouse.cursor_flags().refresh_os_cursor(window);
+        }
+    }
 
     userdata.send_event(Event::WindowEvent {
         window_id: RootWindowId(WindowId(window)),
@@ -1216,6 +1222,9 @@ unsafe fn public_window_callback_inner(
             }
 
             state.set_window_flags_in_place(|f| f.remove(WindowFlags::MARKER_IN_SIZE_MOVE));
+            if state.mouse.cursor_flags().contains(CursorFlags::GRABBED) {
+                let _ = state.mouse.cursor_flags().refresh_os_cursor(window);
+            }
             result = ProcResult::Value(0);
         },
 
@@ -1409,12 +1418,15 @@ unsafe fn public_window_callback_inner(
             };
 
             {
-                let mut w = userdata.window_state_lock();
+                let mut state = userdata.window_state_lock();
                 // See WindowFlags::MARKER_RETAIN_STATE_ON_SIZE docs for info on why this `if` check
                 // exists.
-                if !w.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
+                if !state.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
                     let maximized = wparam == SIZE_MAXIMIZED as usize;
-                    w.set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, maximized));
+                    state.set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, maximized));
+                }
+                if w > 0 && h > 0 && state.mouse.cursor_flags().contains(CursorFlags::GRABBED) {
+                    let _ = state.mouse.cursor_flags().refresh_os_cursor(window);
                 }
             }
             userdata.send_event(event);
@@ -2169,14 +2181,18 @@ unsafe fn public_window_callback_inner(
                 // `WM_MOUSEMOVE` seems to come after `WM_SETCURSOR` for a given cursor movement.
                 let in_client_area = super::loword(lparam as u32) as u32 == HTCLIENT;
                 if in_client_area {
-                    Some(window_state.mouse.selected_cursor.clone())
+                    if window_state.mouse.cursor_flags().contains(CursorFlags::HIDDEN) {
+                        Some(None)
+                    } else {
+                        Some(Some(window_state.mouse.selected_cursor.clone()))
+                    }
                 } else {
                     None
                 }
             };
 
             match set_cursor_to {
-                Some(selected_cursor) => {
+                Some(Some(selected_cursor)) => {
                     let hcursor = match selected_cursor {
                         SelectedCursor::Named(cursor_icon) => unsafe {
                             LoadCursorW(0, util::to_windows_cursor(cursor_icon))
@@ -2184,7 +2200,11 @@ unsafe fn public_window_callback_inner(
                         SelectedCursor::Custom(cursor) => cursor.as_raw_handle(),
                     };
                     unsafe { SetCursor(hcursor) };
-                    result = ProcResult::Value(0);
+                    result = ProcResult::Value(1);
+                },
+                Some(None) => {
+                    unsafe { SetCursor(0) };
+                    result = ProcResult::Value(1);
                 },
                 None => result = ProcResult::DefWindowProc(wparam),
             }
@@ -2610,14 +2630,16 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
                 let now = Instant::now();
                 let mut out = None;
                 if let Ok(mut guard) = LAST_ABS_RAW.lock() {
-                    if let Some((prev_dev, prev_x, prev_y, prev_t)) = *guard {
-                        if prev_dev == dev
-                            && now.saturating_duration_since(prev_t) <= Duration::from_millis(250)
-                        {
-                            let dx = px_x - prev_x;
-                            let dy = px_y - prev_y;
-                            if (dx != 0.0 || dy != 0.0) && dx.hypot(dy) <= 400.0 {
-                                out = Some((dx, dy));
+                    if !util::is_recent_cursor_warp(px_x, px_y) {
+                        if let Some((prev_dev, prev_x, prev_y, prev_t)) = *guard {
+                            if prev_dev == dev
+                                && now.saturating_duration_since(prev_t) <= Duration::from_millis(250)
+                            {
+                                let dx = px_x - prev_x;
+                                let dy = px_y - prev_y;
+                                if (dx != 0.0 || dy != 0.0) && dx.hypot(dy) <= 400.0 {
+                                    out = Some((dx, dy));
+                                }
                             }
                         }
                     }

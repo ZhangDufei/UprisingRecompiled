@@ -1,0 +1,130 @@
+#version 450
+
+// Multi-pass HDR Dual-Kawase / 13-tap CoD-style Bloom pyramid shader.
+// mode 0: Prefilter + 13-tap Karis-weighted Downsample (SDR color -> mip0 linear HDR)
+// mode 1: 13-tap Downsample (mip[i] -> mip[i+1])
+// mode 2: 9-tap Tent Upsample + Additive Merge (lower_mip + curr_mip -> up_mip)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// mode 0/1: source image; mode 2: lower (coarser) mip being upsampled
+layout(set = 0, binding = 0) uniform texture2D src_tex;
+// mode 2 only: current-level mip to add to the upsampled lower mip (dummy in mode 0/1)
+layout(set = 0, binding = 1) uniform texture2D merge_tex;
+layout(set = 0, binding = 2) uniform sampler samp_linear;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst_img;
+
+layout(push_constant) uniform Params {
+    ivec2 dst_size;
+    ivec2 src_size;
+    // 0 = prefilter downsample, 1 = downsample, 2 = tent upsample + merge
+    uint mode;
+    // Soft-knee threshold in linear space (default ~0.72)
+    float threshold;
+    // Soft-knee width (default ~0.45)
+    float knee;
+    // Filter radius scale (1.0 for downsample, ~1.25 for tent upsample)
+    float radius;
+} p;
+
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Soft-knee bright pass with gentle highlight boost so glowing weapons, sky suns,
+// and sacred magic radiate silky light without washing out ordinary walls.
+vec3 prefilter(vec3 c_srgb) {
+    vec3 c = srgb_to_linear(c_srgb);
+    float br = max(max(c.r, c.g), c.b);
+    float soft = br - p.threshold + p.knee;
+    soft = clamp(soft, 0.0, 2.0 * p.knee);
+    soft = (soft * soft) / max(4.0 * p.knee, 1e-4);
+    float contrib = max(soft, br - p.threshold) / max(br, 1e-4);
+    vec3 out_c = c * max(contrib, 0.0);
+    // Clamp extreme outlier pixels to keep bloom temporally rock-stable
+    return min(out_c, vec3(4.0));
+}
+
+float karis_weight(vec3 c) {
+    return 1.0 / (1.0 + luma(c));
+}
+
+vec3 sample_src(vec2 uv) {
+    vec2 clamped = clamp(uv, vec2(0.5) / vec2(p.src_size), vec2(1.0) - vec2(0.5) / vec2(p.src_size));
+    vec3 c = textureLod(sampler2D(src_tex, samp_linear), clamped, 0.0).rgb;
+    return (p.mode == 0u) ? prefilter(c) : c;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.dst_size);
+    vec2 tx = (1.0 / vec2(p.src_size)) * p.radius;
+
+    if (p.mode <= 1u) {
+        // Jimenez 13-tap box-filtered downsample (zero aliasing, zero square ringing)
+        vec3 a = sample_src(uv + vec2(-2.0 * tx.x,  2.0 * tx.y));
+        vec3 b = sample_src(uv + vec2( 0.0,         2.0 * tx.y));
+        vec3 c = sample_src(uv + vec2( 2.0 * tx.x,  2.0 * tx.y));
+
+        vec3 d = sample_src(uv + vec2(-2.0 * tx.x,  0.0));
+        vec3 e = sample_src(uv);
+        vec3 f = sample_src(uv + vec2( 2.0 * tx.x,  0.0));
+
+        vec3 g = sample_src(uv + vec2(-2.0 * tx.x, -2.0 * tx.y));
+        vec3 h = sample_src(uv + vec2( 0.0,        -2.0 * tx.y));
+        vec3 i = sample_src(uv + vec2( 2.0 * tx.x, -2.0 * tx.y));
+
+        vec3 j = sample_src(uv + vec2(-tx.x,  tx.y));
+        vec3 k = sample_src(uv + vec2( tx.x,  tx.y));
+        vec3 l = sample_src(uv + vec2(-tx.x, -tx.y));
+        vec3 m = sample_src(uv + vec2( tx.x, -tx.y));
+
+        vec3 res;
+        if (p.mode == 0u) {
+            // Karis average on first downsample suppresses 1-pixel specular firefly flicker
+            vec3 g0 = (a + b + d + e) * 0.25;
+            vec3 g1 = (b + c + e + f) * 0.25;
+            vec3 g2 = (d + e + g + h) * 0.25;
+            vec3 g3 = (e + f + h + i) * 0.25;
+            vec3 g4 = (j + k + l + m) * 0.25;
+
+            float w0 = karis_weight(g0) * 0.125;
+            float w1 = karis_weight(g1) * 0.125;
+            float w2 = karis_weight(g2) * 0.125;
+            float w3 = karis_weight(g3) * 0.125;
+            float w4 = karis_weight(g4) * 0.500;
+            res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        } else {
+            res = e * 0.125
+                + (a + c + g + i) * 0.03125
+                + (b + d + f + h) * 0.0625
+                + (j + k + l + m) * 0.125;
+        }
+        imageStore(dst_img, gid, vec4(max(res, vec3(0.0)), 1.0));
+    } else {
+        // 9-tap tent upsample of coarser mip + additive merge with current mip
+        vec3 a = sample_src(uv + vec2(-tx.x,  tx.y));
+        vec3 b = sample_src(uv + vec2( 0.0,   tx.y));
+        vec3 c = sample_src(uv + vec2( tx.x,  tx.y));
+        vec3 d = sample_src(uv + vec2(-tx.x,  0.0));
+        vec3 e = sample_src(uv);
+        vec3 f = sample_src(uv + vec2( tx.x,  0.0));
+        vec3 g = sample_src(uv + vec2(-tx.x, -tx.y));
+        vec3 h = sample_src(uv + vec2( 0.0,  -tx.y));
+        vec3 i = sample_src(uv + vec2( tx.x, -tx.y));
+
+        vec3 upsampled = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+        vec3 base = textureLod(sampler2D(merge_tex, samp_linear), uv, 0.0).rgb;
+        // Balanced energy weighting so wide outer bloom stays airy & dreamy
+        vec3 merged = base * 0.62 + upsampled * 0.72;
+        imageStore(dst_img, gid, vec4(max(merged, vec3(0.0)), 1.0));
+    }
+}

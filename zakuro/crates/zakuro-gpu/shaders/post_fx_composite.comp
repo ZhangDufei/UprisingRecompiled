@@ -1,0 +1,358 @@
+#version 450
+
+// Full-resolution Linear-Light Post-FX Composite Shader.
+// Runs directly on the 3D top-screen surface BEFORE native 2D HUD, subtitles,
+// and mirrored battle portraits are drawn — guaranteeing 100% crisp HUD & text!
+//
+// Pipeline order (physically grounded in linear light):
+//   1. Depth-validated Dynamic Bokeh DoF merge (full-res foreground silhouette guard)
+//   2. Jimenez Colored Multi-Bounce GTAO contact shadows (rich, never muddy gray!)
+//   3. Sunlit Depth-Edge Silhouette Rim Light + Live Sky-Tinted Atmospheric Aerial Haze
+//   4. 5-Level Soft HDR Bloom addition
+//   5. White-Point-Calibrated AgX Crisp (Nintendo) or ACES Filmic Tone Mapping + Vibrance
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene_color;
+layout(set = 0, binding = 1) uniform texture2D scene_depth;
+layout(set = 0, binding = 2) uniform texture2D ao_tex;
+layout(set = 0, binding = 3) uniform texture2D bloom_tex;
+layout(set = 0, binding = 4) uniform texture2D dof_tex;
+layout(set = 0, binding = 5) uniform texture2D shadow_tex;
+layout(set = 0, binding = 6) uniform sampler samp_linear;
+layout(set = 0, binding = 7) uniform sampler samp_nearest;
+
+layout(set = 0, binding = 8, std430) readonly buffer PostFxState {
+    float focus_u;
+    float pit_u;
+    float valid_3d;
+    float avg_luma;
+    vec4 sky_rgb;
+    uint initialized;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} state;
+
+layout(set = 0, binding = 9, rgba8) uniform writeonly image2D out_color;
+layout(set = 0, binding = 10) uniform texture2D ssgi_tex;
+
+layout(push_constant) uniform Params {
+    ivec2 size;
+    // bit 0: depth_is_linear, bit 1: reversed_depth
+    // bit 2: gtao_on, bit 3: bloom_on, bit 4: atmosphere_on, bit 5: dof_on,
+    // bit 6: shadow_on, bit 7: is_indoor, bit 8: ssgi_on
+    uint flags;
+    // 0 = Off, 1 = AgX Crisp, 2 = ACES Filmic
+    uint tonemap_mode;
+    // 0 = Showcase, 1 = LandBattle, 2 = AirBattle, 3 = Menu2d
+    uint scene_mode;
+    float gtao_strength;
+    float bloom_strength;
+    float atmosphere_strength;
+    float dof_strength;
+    float vibrance;
+    // Active screen fraction inside padded VRAM depth surface (e.g. 240/256, 400/512)
+    vec2 depth_uv_scale;
+    float shadow_strength;
+    float ssgi_strength;
+} p;
+
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    return pow(clamp(c, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float raw_to_norm(float d) {
+    if ((p.flags & 2u) != 0u) {
+        d = 1.0 - d;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+float depth_to_u(float d_norm) {
+    if ((p.flags & 1u) != 0u) {
+        return clamp(d_norm, 0.0, 1.0);
+    }
+    float z_lin = 1.0 / max(1.0 - d_norm * 0.9992, 0.0008);
+    return clamp(log2(z_lin) / 10.287712, 0.0, 1.0);
+}
+
+// Jimenez et al. (2016) Colored Multi-Bounce Ambient Occlusion approximation.
+// Keeps shadow crevices warm & vibrant instead of washing Nintendo colors into gray!
+vec3 multi_bounce_ao(float visibility, vec3 albedo) {
+    vec3 a =  2.0404 * albedo - 0.3324;
+    vec3 b = -4.7951 * albedo + 0.6417;
+    vec3 c =  2.7552 * albedo + 0.6903;
+    float v = clamp(visibility, 0.0, 1.0);
+    return clamp(v * (v * (v * a + b) + c), vec3(0.0), vec3(1.0));
+}
+
+// Troy Sobotka's AgX (Crisp Nintendo-calibrated for SDR + Bloom [0..2.5])
+vec3 agx_default_contrast_approx(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return  15.5     * x4 * x2
+          - 40.14    * x4 * x
+          + 31.96    * x4
+          - 6.868    * x2 * x
+          + 0.4298   * x2
+          + 0.1191   * x
+          - 0.00232;
+}
+
+vec3 tonemap_agx_crisp(vec3 col) {
+    const mat3 agx_mat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agx_mat_inv = mat3(
+         1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433,  1.15107367264116
+    );
+    // Calibrated AgX Crisp (Nintendo remaster look):
+    // Deep, clean shadows with zero gray lift + bright airy clouds & luminous highlight rolloff.
+    vec3 v = max(col, vec3(0.0)) * 1.12;
+    v = agx_mat * v;
+    const float min_ev = -12.47393;
+    const float max_ev = 4.026069;
+    v = clamp(log2(max(v, vec3(1e-6))), min_ev, max_ev);
+    v = (v - min_ev) / (max_ev - min_ev);
+    v = agx_default_contrast_approx(v);
+    v = agx_mat_inv * v;
+    v = clamp(v, vec3(0.0), vec3(1.0));
+    vec3 lin = srgb_to_linear(v);
+    // Anchor darks cleanly (pow 1.16) while lifting upper midtones/whites cleanly (* 1.18)
+    lin = pow(lin, vec3(1.16)) * 1.18;
+    // Soft highlight shoulder so HDR bloom peaks silkily without harsh clipping
+    lin = lin / (1.0 + max(lin - 0.85, vec3(0.0)) * 0.35);
+    float l = luma(lin);
+    lin = mix(vec3(l), lin, 1.10);
+    return clamp(lin, vec3(0.0), vec3(1.0));
+}
+
+// Stephen Hill fitted ACES Filmic (calibrated for SDR + Bloom [0..2.5])
+vec3 rrt_and_odt_fit(vec3 v) {
+    vec3 a = v * (v + 0.0245786) - 0.000090537;
+    vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return a / b;
+}
+
+vec3 tonemap_aces_filmic(vec3 col) {
+    const mat3 aces_in = mat3(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777
+    );
+    const mat3 aces_out = mat3(
+         1.60475, -0.10208, -0.00327,
+        -0.53108,  1.10813, -0.07276,
+        -0.07367, -0.00605,  1.07602
+    );
+    vec3 v = max(col, vec3(0.0)) * 1.32;
+    v = aces_in * v;
+    v = rrt_and_odt_fit(v);
+    v = aces_out * v;
+    // White-point normalize so neutral 1.0 maps cleanly near 0.93 sRGB with bloom headroom
+    v *= (1.0 / 0.84);
+    return clamp(v, vec3(0.0), vec3(1.0));
+}
+
+// Perceptual vibrance: boosts muted/mid-saturation colors gently without oversaturating
+// already vivid blues/reds or skin tones.
+vec3 apply_vibrance(vec3 lin, float vib) {
+    if (abs(vib) < 0.002) {
+        return lin;
+    }
+    float mx = max(max(lin.r, lin.g), lin.b);
+    float mn = min(min(lin.r, lin.g), lin.b);
+    float sat = (mx > 1e-4) ? ((mx - mn) / mx) : 0.0;
+    float amt = vib * (1.0 - sat * 0.72);
+    float l = luma(lin);
+    return max(mix(vec3(l), lin, 1.0 + amt), vec3(0.0));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.size.x || gid.y >= p.size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.size);
+    vec4 raw_rgba = textureLod(sampler2D(scene_color, samp_nearest), uv, 0.0);
+
+    // Automatically bypass flat 2D menus/logos cleanly
+    float valid = (p.scene_mode == 3u) ? 0.0 : clamp(state.valid_3d, 0.0, 1.0);
+    if (valid < 0.01) {
+        imageStore(out_color, gid, raw_rgba);
+        return;
+    }
+
+    vec3 col = srgb_to_linear(raw_rgba.rgb);
+    float d_norm = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv * p.depth_uv_scale, 0.0).r);
+    float u = depth_to_u(d_norm);
+    bool is_sky = (d_norm >= 0.9988) || (d_norm <= 0.0005);
+
+    // 1. Dynamic Depth of Field blend (with full-res Pit/foreground crisp edge guard!)
+    if ((p.flags & 32u) != 0u && p.dof_strength > 0.005) {
+        vec4 dof_sample = textureLod(sampler2D(dof_tex, samp_linear), uv, 0.0);
+        float half_coc = dof_sample.a;
+        // Full-res depth guard: if this full-res pixel is on a sharp foreground silhouette
+        // (closer than focus - margin in Land/Air), suppress any half-res CoC spill!
+        float fg_keep_sharp = 1.0;
+        if (p.scene_mode == 2u) {
+            float far_start = max(state.focus_u + 0.13, 0.54);
+            fg_keep_sharp = smoothstep(far_start - 0.03, far_start + 0.08, u);
+        } else if (p.scene_mode == 1u) {
+            float safe = max(state.focus_u + 0.04, state.pit_u + 0.06);
+            fg_keep_sharp = smoothstep(safe - 0.03, safe + 0.07, u);
+        } else {
+            fg_keep_sharp = smoothstep(0.035, 0.10, abs(u - state.focus_u));
+        }
+        float blend = clamp(half_coc * fg_keep_sharp * valid, 0.0, 1.0);
+        // Smooth perceptual onset so gentle focus transitions never look stepped
+        blend = smoothstep(0.02, 0.82, blend);
+        col = mix(col, dof_sample.rgb, blend);
+    }
+
+    // 2. Multi-Bounce Colored GTAO Contact Shadows (geometry only; never darkens sky)
+    vec4 ao_data = vec4(1.0, u, 0.0, is_sky ? 1.0 : 0.0);
+    if (((p.flags & 4u) != 0u && p.gtao_strength > 0.005)
+        || ((p.flags & 16u) != 0u && p.atmosphere_strength > 0.005)
+        || ((p.flags & 256u) != 0u && p.ssgi_strength > 0.005)) {
+        ao_data = textureLod(sampler2D(ao_tex, samp_linear), uv, 0.0);
+    }
+    if ((p.flags & 4u) != 0u && p.gtao_strength > 0.005 && !is_sky) {
+        // Guard against half-res AO leaking across sharp depth jumps
+        float ao_depth_diff = abs(ao_data.g - u);
+        float ao_vis = mix(ao_data.r, 1.0, smoothstep(0.025, 0.09, ao_depth_diff));
+        // Shape curve: preserve bright flat surfaces, ground corners & contact creases richly
+        float shaped_vis = pow(clamp(ao_vis, 0.0, 1.0), mix(0.65, 1.55, clamp(p.gtao_strength / 1.5, 0.0, 1.0)));
+        vec3 ao_rgb = multi_bounce_ao(shaped_vis, col);
+        float ao_amt = clamp(p.gtao_strength, 0.0, 1.5) * 0.72 * valid;
+        col *= mix(vec3(1.0), ao_rgb, clamp(ao_amt, 0.0, 0.95));
+    }
+
+    // 2b. Real-Time Directional Sun Shadows (2048x2048 PCF Shadow Map + Screen-Space Contact Shadows)
+    if ((p.flags & 64u) != 0u && p.shadow_strength > 0.005 && !is_sky) {
+        vec4 sh_data = textureLod(sampler2D(shadow_tex, samp_linear), uv, 0.0);
+        // Full-res depth edge guard keeps foreground character silhouettes razor-sharp!
+        float sh_depth_diff = abs(sh_data.g - u);
+        float sh_vis = mix(sh_data.r, 1.0, smoothstep(0.022, 0.085, sh_depth_diff));
+        // Only shadow genuinely lit surfaces: pitch-black crevices stay 100% pure black,
+        // and blazing self-illuminated/emissive crystals/pools soften shadow tint cleanly.
+        float lit_luma = luma(col);
+        float lit_mask = smoothstep(0.015, 0.09, lit_luma);
+        float emissive_guard = 1.0 - smoothstep(0.75, 1.35, lit_luma) * 0.35;
+        bool is_indoor = (p.flags & 128u) != 0u;
+        // Pure deep chromatic attenuation (zero flat gray floor!) with strong chroma preservation
+        // so cast shadows look rich, deep, and crisp instead of muddy desaturated gray.
+        float sky_l = max(luma(state.sky_rgb.rgb), 0.005);
+        vec3 sky_chroma = clamp(state.sky_rgb.rgb / sky_l, vec3(0.65), vec3(1.30));
+        vec3 deep_shadow = mix(vec3(0.14, 0.15, 0.20), sky_chroma * 0.16, smoothstep(0.02, 0.18, sky_l) * 0.55);
+        float indoor_scale = is_indoor ? 0.78 : 1.0;
+        float sh_amt = clamp(p.shadow_strength * 0.72 * indoor_scale, 0.0, 0.88) * valid * lit_mask * emissive_guard;
+        vec3 shadow_mul = mix(mix(vec3(1.0), deep_shadow, sh_amt), vec3(1.0), clamp(sh_vis, 0.0, 1.0));
+        col *= shadow_mul;
+        // Retain rich hue saturation inside shadowed areas instead of washing into neutral gray
+        float sh_dark = (1.0 - clamp(sh_vis, 0.0, 1.0)) * sh_amt;
+        float post_l = luma(col);
+        float sat_boost = is_indoor ? 0.36 : 0.24;
+        col = max(mix(vec3(post_l), col, 1.0 + sat_boost * sh_dark), vec3(0.0));
+    }
+
+    // 2c. Energy-Conserving Screen-Space Global Illumination (Chromatic Shadow Bounce + Floor SSR)
+    // Strictly focuses diffuse indirect bounce into shadows & GTAO crevices so sunlit meadows/plazas
+    // NEVER lose contrast or turn milky, while polished floors reflect glowing lamps & pillars via SSR!
+    if ((p.flags & 256u) != 0u && p.ssgi_strength > 0.005 && !is_sky) {
+        vec4 gi_sample = textureLod(sampler2D(ssgi_tex, samp_linear), uv, 0.0);
+        float gi_depth_diff = abs(ao_data.g - u);
+        float gi_guard = 1.0 - smoothstep(0.03, 0.11, gi_depth_diff);
+        float surf_l = luma(col);
+        // Protect pitch-black pits/crevices from gray lift
+        float dark_guard = smoothstep(0.016, 0.080, surf_l);
+        float ssr_w = clamp(gi_sample.a, 0.0, 0.72);
+        // Diffuse GI focuses tightly into mid-dark shadowed zones & occluded corners (zero bright washout!)
+        float occ_weight = 0.42 + 0.78 * (1.0 - clamp(ao_data.r, 0.0, 1.0));
+        float shadow_focus = (1.0 - 0.84 * smoothstep(0.14, 0.56, surf_l)) * occ_weight;
+        float gi_l = luma(gi_sample.rgb);
+        vec3 gi_vivid = max(mix(vec3(gi_l), gi_sample.rgb, 1.48), vec3(0.0));
+        // Chromatic bounce favors colored walls/lamps over flat neutral white sunlight
+        float gi_mx = max(max(gi_sample.r, gi_sample.g), gi_sample.b);
+        float gi_mn = min(min(gi_sample.r, gi_sample.g), gi_sample.b);
+        float gi_sat = (gi_mx > 1e-4) ? ((gi_mx - gi_mn) / gi_mx) : 0.0;
+        vec3 albedo_proxy = mix(
+            vec3(0.30),
+            clamp(col / max(surf_l, 0.16), vec3(0.24), vec3(1.18)),
+            0.58
+        );
+        float diffuse_gain = 0.44 * (0.45 + 0.75 * gi_sat) * clamp(p.ssgi_strength, 0.0, 1.5)
+            * valid * gi_guard * dark_guard * shadow_focus;
+        col += gi_vivid * albedo_proxy * diffuse_gain;
+
+        // Energy-conserving Floor SSR reflection blend (mixes reflection cleanly without brightening flat floors!)
+        if (ssr_w > 0.02) {
+            float refl_mix = clamp(ssr_w * 0.42 * clamp(p.ssgi_strength, 0.0, 1.35) * valid * gi_guard * dark_guard, 0.0, 0.36);
+            col = mix(col, max(col * 0.88, gi_vivid * 0.92), refl_mix);
+        }
+    }
+
+    // 3. Atmospheric Aerial Perspective & Sunlit Silhouette Rim Light
+    if ((p.flags & 16u) != 0u && p.atmosphere_strength > 0.005 && !is_sky) {
+        vec3 sky_tint = state.sky_rgb.rgb;
+        float sky_l = luma(sky_tint);
+        // 3a. Far-Horizon Aerial Perspective Haze:
+        // Strictly pushed to distant horizon (u > 0.68/0.74) and gated by true sky brightness
+        // so foreground/midground dark cliffs and night/underworld shadows NEVER turn milky gray!
+        float haze_start = (p.scene_mode == 2u) ? 0.68 : 0.74;
+        float haze_t = smoothstep(haze_start, 0.98, u);
+        float sky_haze_gate = smoothstep(0.025, 0.16, sky_l);
+        float screen_y = uv.x;
+        vec3 haze_col = mix(sky_tint * vec3(1.04, 1.02, 0.98), sky_tint * 1.10, smoothstep(0.15, 0.75, screen_y));
+        float max_haze = ((p.scene_mode == 2u) ? 0.24 : 0.18) * clamp(p.atmosphere_strength, 0.0, 1.5) * valid * sky_haze_gate;
+        col = mix(col, haze_col, clamp(haze_t * haze_t * max_haze, 0.0, 0.36));
+
+        // 3b. Subtle Sunlit Depth-Edge Rim Light on lit foreground characters, wings & weapons
+        // (strictly zero on pitch-black surfaces so dark crevices never get gray edge glow!).
+        float rim_edge = ao_data.b;
+        float rim_depth_diff = abs(ao_data.g - u);
+        rim_edge *= (1.0 - smoothstep(0.03, 0.11, rim_depth_diff));
+        vec3 rim_col = mix(sky_tint, vec3(1.0, 0.94, 0.80), 0.55);
+        float rim_power = 0.20 * clamp(p.atmosphere_strength, 0.0, 1.5) * valid;
+        float rim_mask = smoothstep(0.05, 0.28, luma(col));
+        col += rim_col * (rim_edge * rim_power * rim_mask);
+    }
+
+    // 4. Multi-Level Soft HDR Bloom (protect pitch-black pixels from gray veil lift)
+    if ((p.flags & 8u) != 0u && p.bloom_strength > 0.005) {
+        vec3 bloom = textureLod(sampler2D(bloom_tex, samp_linear), uv, 0.0).rgb;
+        // Soft energy gate: genuine glowing beams/explosions bloom cleanly while faint wide
+        // bloom tails cannot lift neighboring pitch-black rocks into milky gray!
+        float bloom_l = luma(bloom);
+        float bloom_gate = smoothstep(0.008, 0.06, bloom_l);
+        float b_scale = p.bloom_strength * 0.42 * valid * bloom_gate;
+        col += bloom * b_scale;
+    }
+
+    // 5. Filmic Tone Mapping + Perceptual Vibrance
+    vec3 final_lin = col;
+    if (p.tonemap_mode == 1u) {
+        final_lin = mix(col, tonemap_agx_crisp(col), valid);
+    } else if (p.tonemap_mode == 2u) {
+        final_lin = mix(col, tonemap_aces_filmic(col), valid);
+    }
+    final_lin = apply_vibrance(final_lin, p.vibrance * valid);
+
+    vec3 out_srgb = linear_to_srgb(final_lin);
+    // Preserve original alpha channel untouched
+    imageStore(out_color, gid, vec4(out_srgb, raw_rgba.a));
+}

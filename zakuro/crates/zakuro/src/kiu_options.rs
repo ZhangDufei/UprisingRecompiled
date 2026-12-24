@@ -555,6 +555,327 @@ fn tab_graphics(ui: &mut Ui, menus: &Menus, settings: &mut Settings, actions: &m
         });
 
     ui.add_space(12.0);
+    plate(ui, "LIGHTING & POST-PROCESSING");
+    let post_fx_ready = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
+    egui::Grid::new("kiu_gfx_post_fx")
+        .num_columns(2)
+        .min_col_width(col_w)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            let pfx_before = settings.post_fx;
+            row(
+                ui,
+                "Visual preset",
+                "One-click lighting & depth-of-field profile (updates live). Applies only to 3D worlds; 2D HUD, crosshairs, subtitles, and menus always remain 100% sharp.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        let mut chosen = settings.post_fx.preset;
+                        let resp = egui::ComboBox::from_id_salt("kiu_postfx_preset")
+                            .width(cw)
+                            .selected_text(chosen.name())
+                            .show_ui(ui, |ui| {
+                                for preset in zakuro_gpu::PostFxPreset::ALL {
+                                    ui.selectable_value(&mut chosen, preset, preset.name());
+                                }
+                            })
+                            .response;
+                        if chosen != settings.post_fx.preset {
+                            if chosen == zakuro_gpu::PostFxPreset::Custom {
+                                settings.post_fx.preset = zakuro_gpu::PostFxPreset::Custom;
+                            } else {
+                                settings.post_fx = zakuro_gpu::PostFxConfig::from_preset(chosen);
+                            }
+                        }
+                        resp
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Ambient occlusion (GTAO)",
+                "Screen-space horizon contact shadows with colored multi-bounce light. Grounds Pit, statues, and temple crevices without making bright colors muddy.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let cb = ui.checkbox(&mut settings.post_fx.gtao_enabled, "");
+                            let sl = ui.add_enabled(
+                                settings.post_fx.gtao_enabled,
+                                egui::Slider::new(&mut settings.post_fx.gtao_strength, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            cb.union(sl)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Dynamic sun shadows",
+                "Real-time directional shadows cast along each chapter's live sun vector: Contact Shadows (Fast) traces fine 3D view-space occlusion; 3D Shadow Map + Contact (AAA) adds a 2048x2048 PCF soft shadow map using KIU's own skinned character & building geometry.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        egui::ComboBox::from_id_salt("kiu_postfx_shadow_mode")
+                            .width(cw)
+                            .selected_text(settings.post_fx.shadow_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in zakuro_gpu::ShadowMode::ALL {
+                                    ui.selectable_value(&mut settings.post_fx.shadow_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Shadow intensity",
+                "Controls how rich and grounded cast sun shadows look (0%-150%), tinted naturally by each chapter's live sky bounce color.",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready && settings.post_fx.shadow_mode != zakuro_gpu::ShadowMode::Off,
+                        egui::Slider::new(&mut settings.post_fx.shadow_strength, 0.0..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Shadow softness",
+                "Controls PCF penumbra filter radius for the 2048x2048 3D shadow map (25%-200%). Lower values give crisp noon shadows; higher values create soft dreamy edges.",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready && settings.post_fx.shadow_mode == zakuro_gpu::ShadowMode::Full3d,
+                        egui::Slider::new(&mut settings.post_fx.shadow_softness, 0.25..=2.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Smooth 3D tessellation",
+                "Hardware Vulkan Phong Tessellation smoothly curves low-poly 3DS silhouettes (Pit, weapons, bosses, arches & columns) using per-vertex tangent planes with crease protection.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        egui::ComboBox::from_id_salt("kiu_postfx_tess_mode")
+                            .width(cw)
+                            .selected_text(settings.post_fx.tess_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in zakuro_gpu::MeshTessMode::ALL {
+                                    ui.selectable_value(&mut settings.post_fx.tess_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "PBR materials (GGX & IBL)",
+                "Real-time physically based shading (GGX metallic/roughness specular, Fresnel, sky/hall environment reflections) with automatic support for companion Ubisoft CHORD `_nrm`/`_orm`/`_emi` maps.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let cb = ui.checkbox(&mut settings.post_fx.pbr_enabled, "");
+                            let sl = ui.add_enabled(
+                                settings.post_fx.pbr_enabled,
+                                egui::Slider::new(&mut settings.post_fx.pbr_strength, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            cb.union(sl)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Surface normal relief",
+                "Controls micro-normal & companion `_nrm.png` bump depth for stone brickwork, wood grain, feathers, and engraved armor (0%-150%).",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready && settings.post_fx.pbr_enabled,
+                        egui::Slider::new(&mut settings.post_fx.pbr_bump_strength, 0.0..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Parallax depth (POM)",
+                "6-step Parallax Occlusion Mapping gives flat castle walls and stone tiles true 3D surface depth without distorting geometry seams (0%-150%).",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready && settings.post_fx.pbr_enabled,
+                        egui::Slider::new(&mut settings.post_fx.pbr_pom_strength, 0.0..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Indirect light bounce (SSGI)",
+                "Half-resolution screen-space global illumination lets glowing streetlamps, lava, stained stone, and sunlit surfaces cast soft colored bounce light onto nearby walls and Pit.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let cb = ui.checkbox(&mut settings.post_fx.ssgi_enabled, "");
+                            let sl = ui.add_enabled(
+                                settings.post_fx.ssgi_enabled,
+                                egui::Slider::new(&mut settings.post_fx.ssgi_strength, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            cb.union(sl)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Soft HDR bloom",
+                "5-level Karis-filtered soft glow for sunbeams, sacred treasures, glowing weapon shots, and magic explosions without harsh 1-pixel flicker.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let cb = ui.checkbox(&mut settings.post_fx.bloom_enabled, "");
+                            let sl = ui.add_enabled(
+                                settings.post_fx.bloom_enabled,
+                                egui::Slider::new(&mut settings.post_fx.bloom_strength, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            cb.union(sl)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Tone mapping",
+                "Linear-space filmic highlight rolloff. AgX Crisp keeps bright skies and golden colors lush and airy (Nintendo remaster style); ACES Filmic adds deeper cinematic contrast.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        egui::ComboBox::from_id_salt("kiu_postfx_tonemap")
+                            .width(cw)
+                            .selected_text(settings.post_fx.tonemap.name())
+                            .show_ui(ui, |ui| {
+                                for mode in zakuro_gpu::ToneMapMode::ALL {
+                                    ui.selectable_value(&mut settings.post_fx.tonemap, mode, mode.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Color vibrance",
+                "Perceptual color richness adjustment (-30% to +50%) that gently enlivens muted textures without oversaturating bright skies or skin tones.",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready,
+                        egui::Slider::new(&mut settings.post_fx.vibrance, -0.30..=0.50)
+                            .step_by(0.02)
+                            .custom_formatter(|v, _| {
+                                let pct = (v * 100.0).round();
+                                if pct.abs() < 0.5 {
+                                    "0% (Neutral)".to_owned()
+                                } else if pct > 0.0 {
+                                    format!("+{pct:.0}%")
+                                } else {
+                                    format!("{pct:.0}%")
+                                }
+                            }),
+                    )
+                },
+            );
+            row(
+                ui,
+                "Atmosphere & rim light",
+                "Live sky-tinted distance aerial haze for grand scale plus a subtle sunlit depth-edge sheen on foreground characters and weapons.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        ui.horizontal(|ui| {
+                            let cb = ui.checkbox(&mut settings.post_fx.atmosphere_enabled, "");
+                            let sl = ui.add_enabled(
+                                settings.post_fx.atmosphere_enabled,
+                                egui::Slider::new(&mut settings.post_fx.atmosphere_strength, 0.0..=1.5)
+                                    .step_by(0.05)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            cb.union(sl)
+                        })
+                        .inner
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "Dynamic depth of field",
+                "Scene-aware circular bokeh DoF: Air Battles soften only the far horizon (Pit & enemies stay razor-sharp); Land Battles protect Pit and smoothly pull focus on Z-Target; Cutscenes, Solo Hub & Idol/Weapon viewers use rich cinematic bokeh.",
+                |ui| {
+                    ui.add_enabled_ui(post_fx_ready, |ui| {
+                        egui::ComboBox::from_id_salt("kiu_postfx_dof_mode")
+                            .width(cw)
+                            .selected_text(settings.post_fx.dof_mode.name())
+                            .show_ui(ui, |ui| {
+                                for mode in zakuro_gpu::DofMode::ALL {
+                                    ui.selectable_value(&mut settings.post_fx.dof_mode, mode, mode.name());
+                                }
+                            })
+                            .response
+                    })
+                    .inner
+                },
+            );
+            row(
+                ui,
+                "DoF bokeh strength",
+                "Controls blur disc intensity when Dynamic Depth of Field is enabled (0%-150%).",
+                |ui| {
+                    ui.add_enabled(
+                        post_fx_ready && settings.post_fx.dof_mode != zakuro_gpu::DofMode::Off,
+                        egui::Slider::new(&mut settings.post_fx.dof_strength, 0.0..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                },
+            );
+            // If user tweaked any individual lighting/DoF control, keep preset badge synced automatically.
+            if settings.post_fx != pfx_before && settings.post_fx.preset == pfx_before.preset {
+                settings.post_fx.sync_preset_label();
+            }
+        });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(if post_fx_ready {
+            "All lighting & DoF controls update live on the 3D scene only — HUD, reticles, subtitles, and menus stay 100% sharp."
+        } else {
+            "Requires Vulkan backend + Hardware 3D rasterizer."
+        })
+        .small()
+        .color(MUTED_INK),
+    );
+
+    ui.add_space(12.0);
     plate(ui, "DISPLAY");
     egui::Grid::new("kiu_gfx_display")
         .num_columns(2)

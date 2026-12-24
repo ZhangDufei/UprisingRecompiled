@@ -3,6 +3,8 @@ use std::iter::once;
 use std::ops::BitAnd;
 use std::os::windows::prelude::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::{io, mem, ptr};
 
 use crate::utils::Lazy;
@@ -17,11 +19,12 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
-    GetWindowRect, IsIconic, ShowCursor, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP,
-    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
-    WINDOWPLACEMENT,
+    ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowPlacement, GetWindowRect, IsIconic, SetCursor, SetCursorPos, ShowCursor,
+    IDC_APPSTARTING,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, WINDOWPLACEMENT,
 };
 
 use crate::window::CursorIcon;
@@ -94,8 +97,24 @@ pub fn is_maximized(window: HWND) -> bool {
 pub fn set_cursor_hidden(hidden: bool) {
     static HIDDEN: AtomicBool = AtomicBool::new(false);
     let changed = HIDDEN.swap(hidden, Ordering::SeqCst) ^ hidden;
-    if changed {
-        unsafe { ShowCursor(BOOL::from(!hidden)) };
+    if hidden {
+        if changed {
+            for _ in 0..16 {
+                if unsafe { ShowCursor(0) } < 0 {
+                    break;
+                }
+            }
+        }
+        // Clear the active HCURSOR as well so Win32 `GetCursorInfo()` and DXGI
+        // Desktop Duplication (Sunshine / Apollo / Moonlight) reliably observe
+        // a hidden game cursor rather than a stale `IDC_ARROW`.
+        unsafe { SetCursor(0) };
+    } else if changed {
+        for _ in 0..16 {
+            if unsafe { ShowCursor(1) } >= 0 {
+                break;
+            }
+        }
     }
 }
 
@@ -104,6 +123,38 @@ pub fn get_cursor_position() -> Result<POINT, io::Error> {
         let mut point: POINT = mem::zeroed();
         win_to_err(GetCursorPos(&mut point)).map(|_| point)
     }
+}
+
+static RECENT_WARP_SCREEN_POS: Mutex<Option<(f64, f64, Instant)>> = Mutex::new(None);
+
+pub fn record_recent_cursor_warp(x: i32, y: i32) {
+    if let Ok(mut guard) = RECENT_WARP_SCREEN_POS.lock() {
+        *guard = Some((x as f64, y as f64, Instant::now()));
+    }
+}
+
+/// Returns true when a raw `MOUSE_MOVE_ABSOLUTE` sample matches a synthetic `SetCursorPos`
+/// warp we issued within the last 80ms (prevents virtual/streaming mouse drivers from
+/// emitting a backward snap when the host re-centers the pointer).
+pub fn is_recent_cursor_warp(px_x: f64, px_y: f64) -> bool {
+    if let Ok(mut guard) = RECENT_WARP_SCREEN_POS.lock() {
+        if let Some((wx, wy, t)) = *guard {
+            if t.elapsed() <= Duration::from_millis(80) {
+                if (px_x - wx).abs() <= 4.0 && (px_y - wy).abs() <= 4.0 {
+                    *guard = None;
+                    return true;
+                }
+            } else {
+                *guard = None;
+            }
+        }
+    }
+    false
+}
+
+pub fn set_cursor_pos_screen(x: i32, y: i32) -> Result<(), io::Error> {
+    record_recent_cursor_warp(x, y);
+    win_to_err(unsafe { SetCursorPos(x, y) })
 }
 
 pub fn get_cursor_clip() -> Result<RECT, io::Error> {
@@ -137,7 +188,7 @@ pub fn get_desktop_rect() -> RECT {
 }
 
 pub fn is_focused(window: HWND) -> bool {
-    window == unsafe { GetActiveWindow() }
+    unsafe { window == GetActiveWindow() || window == GetForegroundWindow() }
 }
 
 pub fn is_minimized(window: HWND) -> bool {

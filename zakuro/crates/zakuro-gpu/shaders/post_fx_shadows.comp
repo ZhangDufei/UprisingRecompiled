@@ -1,0 +1,266 @@
+#version 450
+
+// Half-resolution AAA Dual-Layer Sun Shadow Evaluator:
+//   Layer 1 (Full3d): 2048x2048 True 3D Shadow Map with 16-tap IGN-rotated Poisson PCF
+//                     and normal-offset slope bias (zero acne, zero peter panning!)
+//   Layer 2 (Contact): 16-step Metric 3D Screen-Space Ray-Marched Contact Shadows
+//                      along the exact live chapter sun vector (REG_LIGHTS)!
+//
+// Output RGBA16F (matches `post_fx_bilateral.comp` format for direct edge-preserving denoise!):
+//   .r = shadow visibility in [0, 1] (1 = fully sunlit, 0 = fully shadowed)
+//   .g = perceptual log-depth u in [0, 1] (bilateral edge guide)
+//   .b = N dot L sunlit factor in [0, 1] (preserved cleanly through bilateral blur)
+//   .a = sky mask (1.0 = sky/clear, 0.0 = 3D geometry)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene_depth;
+layout(set = 0, binding = 1) uniform texture2D shadow_map;
+layout(set = 0, binding = 2) uniform sampler samp_nearest;
+
+layout(set = 0, binding = 3, std140) uniform ShadowParams {
+    // Camera projection matrix P (row-major in Rust -> stored as 4 vec4 rows for exact dot4!)
+    vec4 proj_r0;
+    vec4 proj_r1;
+    vec4 proj_r2;
+    vec4 proj_r3;
+    // Exact inverse camera projection matrix inv_P (4 rows)
+    vec4 inv_proj_r0;
+    vec4 inv_proj_r1;
+    vec4 inv_proj_r2;
+    vec4 inv_proj_r3;
+    // Light-space shadow matrix M_shadow_sample mapping Camera View-Space -> Shadow NDC (4 rows)
+    vec4 shadow_r0;
+    vec4 shadow_r1;
+    vec4 shadow_r2;
+    vec4 shadow_r3;
+    // .xyz = unit sun direction in camera view space (toward sun); .w = has_shadow_map (0 or 1)
+    vec4 sun_dir;
+    // .x = shadow_softness (0.25..2.0), .y = z_near (world units), .z = shadow_radius (world units), .w = shadow_depth_half
+    vec4 tuning;
+    // .xy = output half-res size, .zw = depth_uv_scale (e.g. 240/256, 400/512)
+    vec4 screen_info;
+    // .x = flags (bit0: depth_is_linear, bit1: reversed_depth, bit2: has_exact_proj, bit3: contact_on), .y = shadow_map_res (2048)
+    uvec4 mode_flags;
+} u;
+
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D shadow_out;
+
+const vec2 POISSON16[16] = vec2[16](
+    vec2(-0.94201624, -0.39906216),
+    vec2( 0.94558609, -0.76890725),
+    vec2(-0.09418410, -0.92938870),
+    vec2( 0.34495938,  0.29387760),
+    vec2(-0.91588581,  0.45771432),
+    vec2(-0.81544232, -0.87912464),
+    vec2(-0.38277543,  0.27676845),
+    vec2( 0.97484398,  0.75648379),
+    vec2( 0.44323325, -0.97511554),
+    vec2( 0.53742981, -0.47373420),
+    vec2(-0.26496911, -0.41893023),
+    vec2( 0.79197514,  0.19090188),
+    vec2(-0.24188840,  0.99706507),
+    vec2(-0.81409955,  0.91437590),
+    vec2( 0.19984126,  0.78641367),
+    vec2( 0.14383161, -0.14100790)
+);
+
+float raw_to_norm(float d) {
+    if ((u.mode_flags.x & 2u) != 0u) {
+        d = 1.0 - d;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+float depth_to_u(float d_norm) {
+    if ((u.mode_flags.x & 1u) != 0u) {
+        return clamp(d_norm, 0.0, 1.0);
+    }
+    float z_lin = 1.0 / max(1.0 - d_norm * 0.9992, 0.0008);
+    return clamp(log2(z_lin) / 10.287712, 0.0, 1.0);
+}
+
+float ign(vec2 pix) {
+    return fract(52.9829189 * fract(dot(pix, vec2(0.06711056, 0.00583715))));
+}
+
+vec4 mul_proj(vec4 v) {
+    return vec4(
+        dot(u.proj_r0, v),
+        dot(u.proj_r1, v),
+        dot(u.proj_r2, v),
+        dot(u.proj_r3, v)
+    );
+}
+
+vec4 mul_inv_proj(vec4 c) {
+    return vec4(
+        dot(u.inv_proj_r0, c),
+        dot(u.inv_proj_r1, c),
+        dot(u.inv_proj_r2, c),
+        dot(u.inv_proj_r3, c)
+    );
+}
+
+vec4 mul_shadow(vec4 v) {
+    return vec4(
+        dot(u.shadow_r0, v),
+        dot(u.shadow_r1, v),
+        dot(u.shadow_r2, v),
+        dot(u.shadow_r3, v)
+    );
+}
+
+// Reconstruct exact 3D camera view-space position from active screen UV and hardware depth.
+vec3 unproject_view(vec2 uv, float d_raw) {
+    // Forward vertex shader outputs gl_Position = (position.xy, -position.z, position.w),
+    // so hardware depth d_raw = -position.z / position.w -> position.z / position.w = -d_raw!
+    vec4 clip = vec4(uv * 2.0 - 1.0, -d_raw, 1.0);
+    vec4 v4 = mul_inv_proj(clip);
+    float inv_w = (abs(v4.w) > 1e-6) ? (1.0 / v4.w) : 1.0;
+    return v4.xyz * inv_w;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 out_size = ivec2(u.screen_info.xy);
+    if (gid.x >= out_size.x || gid.y >= out_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / u.screen_info.xy;
+    vec2 depth_scale = u.screen_info.zw;
+    float d_center = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv * depth_scale, 0.0).r);
+    float u_center = depth_to_u(d_center);
+
+    // Skip skybox, ultra-near clip artifacts, or frames without a valid 3D projection matrix
+    if (d_center >= 0.9985 || d_center <= 0.0005 || (u.mode_flags.x & 4u) == 0u) {
+        imageStore(shadow_out, gid, vec4(1.0, u_center, 1.0, 1.0));
+        return;
+    }
+
+    vec2 texel = 1.0 / u.screen_info.xy;
+    vec3 v0 = unproject_view(uv, d_center);
+    float dist_cam = max(length(v0), 1e-3);
+
+    // Reconstruct sharp 3D view-space normal using minimum-depth-jump finite differences
+    float d_xp = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv + vec2(texel.x, 0.0)) * depth_scale, 0.0).r);
+    float d_xm = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv - vec2(texel.x, 0.0)) * depth_scale, 0.0).r);
+    float d_yp = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv + vec2(0.0, texel.y)) * depth_scale, 0.0).r);
+    float d_ym = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), (uv - vec2(0.0, texel.y)) * depth_scale, 0.0).r);
+
+    vec3 v_xp = unproject_view(uv + vec2(texel.x, 0.0), d_xp);
+    vec3 v_xm = unproject_view(uv - vec2(texel.x, 0.0), d_xm);
+    vec3 v_yp = unproject_view(uv + vec2(0.0, texel.y), d_yp);
+    vec3 v_ym = unproject_view(uv - vec2(0.0, texel.y), d_ym);
+
+    vec3 dpdx = (abs(v_xp.z - v0.z) < abs(v_xm.z - v0.z)) ? (v_xp - v0) : (v0 - v_xm);
+    vec3 dpdy = (abs(v_yp.z - v0.z) < abs(v_ym.z - v0.z)) ? (v_yp - v0) : (v0 - v_ym);
+    vec3 normal = normalize(cross(dpdx, dpdy));
+    // Ensure normal faces camera (-v0 points toward camera at origin)
+    if (dot(normal, -v0) < 0.0) {
+        normal = -normal;
+    }
+
+    vec3 L = normalize(u.sun_dir.xyz);
+    float ndotl = dot(normal, L);
+    // Cast shadows strictly onto surfaces clearly facing the light; smoothly fade out
+    // at grazing angles (< 0.12) and backfaces to eliminate curved-wall acne & double-darkening.
+    float sun_facing = smoothstep(0.12, 0.36, ndotl);
+
+    float noise = ign(vec2(gid));
+    float angle = noise * 6.2831853;
+    float ca = cos(angle);
+    float sa = sin(angle);
+    mat2 rot = mat2(ca, -sa, sa, ca);
+
+    // =========================================================================
+    // LAYER 1: 2048x2048 True 3D PCF Soft Shadow Map
+    // =========================================================================
+    float shadow_map_vis = 1.0;
+    if (u.sun_dir.w > 0.5 && sun_facing > 0.005) {
+        float sm_res = max(float(u.mode_flags.y), 512.0);
+        float texel_world = (2.0 * u.tuning.z) / sm_res;
+        // Normal-offset slope bias eliminates grazing-angle wall stripes & acne cleanly without peter-panning!
+        float slope = clamp(1.0 - max(ndotl, 0.0), 0.0, 1.0);
+        vec3 v_biased = v0 + normal * (texel_world * (1.85 + 4.0 * slope)) + L * (texel_world * 1.15);
+        vec4 s_clip = mul_shadow(vec4(v_biased, 1.0));
+        vec2 s_uv = s_clip.xy * 0.5 + 0.5;
+        float s_z = s_clip.z;
+
+        if (s_uv.x > 0.004 && s_uv.x < 0.996 && s_uv.y > 0.004 && s_uv.y < 0.996 && s_z > 0.0005 && s_z < 0.9995) {
+            float pcf_rad = (2.35 * clamp(u.tuning.x, 0.25, 2.0)) / sm_res;
+            float depth_eps = (texel_world * (0.95 + 2.4 * slope)) / max(2.0 * u.tuning.w, 1.0);
+            float lit = 0.0;
+            for (int i = 0; i < 16; ++i) {
+                vec2 off = (rot * POISSON16[i]) * pcf_rad;
+                float map_d = textureLod(sampler2D(shadow_map, samp_nearest), clamp(s_uv + off, vec2(0.001), vec2(0.999)), 0.0).r;
+                lit += (s_z - depth_eps <= map_d) ? 1.0 : 0.0;
+            }
+            float raw_vis = lit * (1.0 / 16.0);
+            // Smooth edge fade near Shadow Map frustum boundary so no hard shadow box ever appears
+            float edge = max(abs(s_uv.x - 0.5), abs(s_uv.y - 0.5));
+            float frustum_fade = 1.0 - smoothstep(0.42, 0.495, edge);
+            shadow_map_vis = mix(1.0, raw_vis, frustum_fade);
+        }
+    }
+
+    // =========================================================================
+    // LAYER 2: 16-Step Metric 3D Screen-Space Ray-Marched Sun Contact Shadows
+    // =========================================================================
+    float contact_vis = 1.0;
+    if ((u.mode_flags.x & 8u) != 0u && sun_facing > 0.005) {
+        // Adaptive ray length in real game world units: crisp millimeter contact shadows up close,
+        // longer directional shadows on mid-distance characters, pillars, arches & stairs.
+        float ray_len = clamp(dist_cam * 0.11, u.tuning.y * 0.9, u.tuning.z * 0.30);
+        // Thickness threshold prevents foreground objects from casting bogus infinite shadows onto far walls
+        float thickness = max(dist_cam * 0.028, u.tuning.y * 0.40);
+        float start_bias = max(dist_cam * 0.004, u.tuning.y * 0.08);
+        vec3 ray_origin = v0 + normal * start_bias;
+
+        float occluded = 0.0;
+        const int STEPS = 16;
+        for (int s = 1; s <= STEPS; ++s) {
+            float t_frac = (float(s) - 0.5 + 0.5 * noise) / float(STEPS);
+            // Quadratic step spacing gives dense millimeter precision right at contact points!
+            float t = ray_len * (t_frac * t_frac);
+            vec3 sample_v = ray_origin + L * t;
+            vec4 sc = mul_proj(vec4(sample_v, 1.0));
+            if (sc.w <= 1e-4) {
+                break;
+            }
+            vec2 suv = (sc.xy / sc.w) * 0.5 + 0.5;
+            if (suv.x <= 0.003 || suv.x >= 0.997 || suv.y <= 0.003 || suv.y >= 0.997) {
+                break;
+            }
+            float ray_d = -sc.z / sc.w;
+            if (ray_d <= 0.0005 || ray_d >= 0.9985) {
+                break;
+            }
+            float buf_d = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), suv * depth_scale, 0.0).r);
+            if (buf_d < 0.9985 && buf_d < ray_d) {
+                // Convert buffer depth at hit pixel to metric view Z to verify real physical thickness!
+                vec3 buf_v = unproject_view(suv, buf_d);
+                float dz = (-sample_v.z) - (-buf_v.z);
+                if (dz > start_bias * 0.5 && dz < thickness) {
+                    // Fade softly near ray tail & screen boundary so contact shadows never pop harshly
+                    float tail_fade = 1.0 - smoothstep(0.65, 1.0, t_frac);
+                    float border_fade = smoothstep(0.003, 0.05, min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y)));
+                    occluded = max(occluded, tail_fade * border_fade);
+                    if (occluded >= 0.98) {
+                        break;
+                    }
+                }
+            }
+        }
+        contact_vis = 1.0 - occluded * 0.88;
+    }
+
+    // Combine true 3D Shadow Map with fine-detail Contact Shadows, modulated cleanly by sun_facing
+    float combined = min(shadow_map_vis, contact_vis);
+    // Gently fade shadows at extreme horizon distance where depth precision becomes coarse
+    float far_fade = 1.0 - smoothstep(0.74, 0.92, u_center);
+    float final_vis = mix(1.0, combined, sun_facing * far_fade);
+
+    imageStore(shadow_out, gid, vec4(clamp(final_vis, 0.0, 1.0), u_center, sun_facing, 0.0));
+}

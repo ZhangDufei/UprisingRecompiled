@@ -1,0 +1,191 @@
+#version 450
+
+// Half-resolution 24-tap Vogel Golden-Angle Circular Bokeh Depth of Field.
+// Adapts automatically to KIU's live gameplay mode:
+//   AirBattle (2):  Distant atmospheric far-DoF ONLY (Pit, reticle, bullets & enemies 100% sharp!)
+//   LandBattle (1): Near-protected combat DoF (Pit & mid combat sharp; distant arena gently blurred;
+//                   smooth focal pull when Z-Targeting)
+//   Showcase (0):   Richer cinematic bokeh for Cutscenes, Solo Hub, Weapon Preview & Idol Viewer
+//
+// Surface orientation (PICA200 tiled 240x400 top screen):
+//   uv.x -> screen vertical (0=bottom, 1=top)
+//   uv.y -> screen horizontal (0=right, 1=left)
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene_color;
+layout(set = 0, binding = 1) uniform texture2D scene_depth;
+layout(set = 0, binding = 2) uniform sampler samp_linear;
+layout(set = 0, binding = 3) uniform sampler samp_nearest;
+
+layout(set = 0, binding = 4, std430) readonly buffer PostFxState {
+    float focus_u;
+    float pit_u;
+    float valid_3d;
+    float avg_luma;
+    vec4 sky_rgb;
+    uint initialized;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} state;
+
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D dof_out;
+
+layout(push_constant) uniform Params {
+    ivec2 out_size;
+    // 0 = Showcase/Cutscene, 1 = LandBattle, 2 = AirBattle, 3 = Menu2d
+    uint scene_mode;
+    // 1 = Adaptive, 2 = Cinematic
+    uint dof_mode;
+    // bit 0: depth_is_linear, bit 1: reversed_depth
+    uint flags;
+    // User strength slider [0..1.5]
+    float strength;
+    // Active screen aspect ratio (e.g. 16/9 = 1.7778) so bokeh discs stay geometrically circular!
+    float top_aspect;
+    float pad0;
+    // Active screen fraction inside padded VRAM depth surface (e.g. 240/256, 400/512)
+    vec2 depth_uv_scale;
+} p;
+
+const float GOLDEN_ANGLE = 2.39996323;
+
+float raw_to_norm(float d) {
+    if ((p.flags & 2u) != 0u) {
+        d = 1.0 - d;
+    }
+    return clamp(d, 0.0, 1.0);
+}
+
+float depth_to_u(float d_norm) {
+    if ((p.flags & 1u) != 0u) {
+        return clamp(d_norm, 0.0, 1.0);
+    }
+    float z_lin = 1.0 / max(1.0 - d_norm * 0.9992, 0.0008);
+    return clamp(log2(z_lin) / 10.287712, 0.0, 1.0);
+}
+
+vec3 srgb_to_linear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+float ign(vec2 pix) {
+    return fract(52.9829189 * fract(dot(pix, vec2(0.06711056, 0.00583715))));
+}
+
+// Compute signed Circle of Confusion in [-1, +1] (negative = near, positive = far, 0 = razor sharp)
+float compute_coc(float u, float d_norm, float focus_u, float pit_u) {
+    // Protect ultra-near HUD/reticle planes if any ever wrote depth
+    if (d_norm <= 0.001) {
+        return 0.0;
+    }
+
+    float cinematic_mul = (p.dof_mode == 2u) ? 1.40 : 1.0;
+
+    if (p.scene_mode == 2u) {
+        // AIR BATTLE: Distant atmospheric far-DoF ONLY!
+        // Keep Pit, reticle, projectiles, and entire active flight combat zone 100% sharp.
+        float far_start = max(focus_u + 0.14, 0.56);
+        float far_range = (p.dof_mode == 2u) ? 0.24 : 0.30;
+        float far_coc = smoothstep(far_start, far_start + far_range, u);
+        // Tightly cap max Air Battle blur so distant incoming hazards remain effortlessly readable
+        float air_cap = (p.dof_mode == 2u) ? 0.58 : 0.42;
+        return far_coc * air_cap;
+    } else if (p.scene_mode == 1u) {
+        // LAND BATTLE: Combat-safe DoF with Pit foreground protection!
+        // Everything from Pit through the focused combat target stays sharp.
+        float near_safe = min(pit_u, focus_u) - 0.04;
+        float far_start = focus_u + ((p.dof_mode == 2u) ? 0.08 : 0.12);
+        float far_range = (p.dof_mode == 2u) ? 0.24 : 0.30;
+        float far_coc = smoothstep(far_start, far_start + far_range, u);
+
+        // Very gentle near blur ONLY for extreme camera-clipping clutter closer than Pit
+        float near_coc = 0.0;
+        if (p.dof_mode == 2u && u < near_safe - 0.05) {
+            near_coc = -smoothstep(near_safe - 0.05, max(near_safe - 0.22, 0.02), u) * 0.35;
+        }
+        return clamp((far_coc * 0.78 * cinematic_mul) + near_coc, -0.45, 0.92);
+    } else {
+        // SHOWCASE / CUTSCENE / SOLO HUB / IDOL & WEAPON VIEWER: Rich cinematic bokeh!
+        float deadzone = (p.dof_mode == 2u) ? 0.045 : 0.075;
+        float diff = u - focus_u;
+        float far_coc = smoothstep(deadzone, deadzone + 0.24, diff);
+        float near_coc = -smoothstep(deadzone + 0.03, deadzone + 0.26, -diff) * 0.55;
+        return clamp((far_coc * 0.95 + near_coc) * cinematic_mul, -0.75, 1.0);
+    }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(p.out_size);
+    vec3 center_col = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), uv, 0.0).rgb);
+
+    if (state.valid_3d < 0.02 || p.scene_mode == 3u) {
+        imageStore(dof_out, gid, vec4(center_col, 0.0));
+        return;
+    }
+
+    float d_center = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), uv * p.depth_uv_scale, 0.0).r);
+    float u_center = depth_to_u(d_center);
+    float coc_center = compute_coc(u_center, d_center, state.focus_u, state.pit_u);
+    float abs_coc = abs(coc_center) * clamp(p.strength, 0.0, 1.5) * state.valid_3d;
+
+    // Early-out for razor-sharp pixels (saves huge bandwidth on Pit & foreground combat!)
+    if (abs_coc < 0.025) {
+        imageStore(dof_out, gid, vec4(center_col, 0.0));
+        return;
+    }
+
+    // Aspect-corrected maximum blur disc radius in surface UV space
+    // Surface X = screen vertical (1.0), Surface Y = screen horizontal (1.0 / top_aspect)
+    float max_rad_v = 0.0145 * min(abs_coc, 1.35);
+    vec2 disc_uv = vec2(max_rad_v, max_rad_v / max(p.top_aspect, 1.0));
+    vec2 texel = 1.0 / vec2(p.out_size);
+
+    float rot = ign(vec2(gid)) * 6.2831853;
+    const int SAMPLES = 24;
+
+    vec3 accum = center_col * 0.35;
+    float total_w = 0.35;
+
+    for (int i = 0; i < SAMPLES; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(SAMPLES));
+        float theta = float(i) * GOLDEN_ANGLE + rot;
+        vec2 offset = vec2(cos(theta), sin(theta)) * (r * disc_uv);
+        vec2 suv = clamp(uv + offset, texel * 0.5, vec2(1.0) - texel * 0.5);
+
+        float d_s = raw_to_norm(textureLod(sampler2D(scene_depth, samp_nearest), suv * p.depth_uv_scale, 0.0).r);
+        float u_s = depth_to_u(d_s);
+        float coc_s = compute_coc(u_s, d_s, state.focus_u, state.pit_u);
+        float abs_coc_s = abs(coc_s) * clamp(p.strength, 0.0, 1.5) * state.valid_3d;
+
+        // Depth-aware bleed rejection:
+        // If the sample is significantly closer (sharp foreground Pit/wings) than a blurred
+        // background pixel, reject it so Pit NEVER bleeds a blurry ghost halo onto the sky!
+        float fg_guard = 1.0;
+        if (u_s + 0.035 < u_center) {
+            // Only allow closer sample to contribute if the closer sample itself is out-of-focus
+            fg_guard = smoothstep(0.04, 0.25, abs_coc_s);
+        }
+
+        // Sample's own CoC must reach this pixel's radius for clean bokeh boundaries
+        float coc_reach = smoothstep(r * abs_coc - 0.12, r * abs_coc + 0.18, max(abs_coc_s, abs_coc * 0.65));
+
+        vec3 scol = srgb_to_linear(textureLod(sampler2D(scene_color, samp_linear), suv, 0.0).rgb);
+        // Subtle bokeh highlight boost (makes glowing lamps, stars & magic form creamy circular orbs)
+        float luma_s = dot(scol, vec3(0.2126, 0.7152, 0.0722));
+        float bokeh_w = 1.0 + smoothstep(0.60, 1.15, luma_s) * 1.45;
+
+        float w = fg_guard * mix(0.25, 1.0, coc_reach) * bokeh_w;
+        accum += scol * w;
+        total_w += w;
+    }
+
+    vec3 blurred = accum / max(total_w, 1e-4);
+    imageStore(dof_out, gid, vec4(blurred, clamp(abs_coc, 0.0, 1.0)));
+}

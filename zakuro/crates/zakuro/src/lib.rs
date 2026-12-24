@@ -685,6 +685,8 @@ fn init_app(
         last_relative_motion: None,
         absolute_pointer_aim: false,
         abs_pointer_streak: 0,
+        pending_cursor_warp: None,
+        last_grab_check: Instant::now(),
         manual_aim_off: false,
         aim_untaken: 0,
         last_title_update: Instant::now(),
@@ -742,6 +744,7 @@ fn init_app(
         zoom_save_deadline: None,
     };
     app.sync_hud_config();
+    zakuro_gpu::set_post_fx_config(app.settings.post_fx);
     #[cfg(not(target_os = "horizon"))]
     if let Some(dir) = app.data_dir.as_deref() {
         app.menus.achievements.store = achievements::AchievementStore::load(dir.join("achievements.json"));
@@ -962,6 +965,76 @@ fn paint_test_pattern(config: Config) -> System {
 }
 
 fn run_headless(game: &mut Running, frames: u64) {
+    if let Ok(preset_str) = std::env::var("ZAKURO_POSTFX_PRESET") {
+        let preset = match preset_str.trim().to_ascii_lowercase().as_str() {
+            "off" => zakuro_gpu::PostFxPreset::Off,
+            "cinematic" => zakuro_gpu::PostFxPreset::Cinematic,
+            _ => zakuro_gpu::PostFxPreset::NintendoCrisp,
+        };
+        let mut cfg = zakuro_gpu::PostFxConfig::from_preset(preset);
+        if let Ok(sh_str) = std::env::var("ZAKURO_POSTFX_SHADOW_MODE") {
+            cfg.shadow_mode = match sh_str.trim().to_ascii_lowercase().as_str() {
+                "off" => zakuro_gpu::ShadowMode::Off,
+                "contact" | "contact_only" => zakuro_gpu::ShadowMode::ContactOnly,
+                _ => zakuro_gpu::ShadowMode::Full3d,
+            };
+            cfg.sync_preset_label();
+        }
+        if let Ok(pbr_str) = std::env::var("ZAKURO_POSTFX_PBR") {
+            let v = pbr_str.trim().to_ascii_lowercase();
+            if v == "off" || v == "0" || v == "false" {
+                cfg.pbr_enabled = false;
+                cfg.pbr_strength = 0.0;
+            } else if let Ok(f) = v.parse::<f32>() {
+                cfg.pbr_enabled = f > 0.005;
+                cfg.pbr_strength = f.clamp(0.0, 1.5);
+            }
+            cfg.sync_preset_label();
+        }
+        if let Ok(ssgi_str) = std::env::var("ZAKURO_POSTFX_SSGI") {
+            let v = ssgi_str.trim().to_ascii_lowercase();
+            if v == "off" || v == "0" || v == "false" {
+                cfg.ssgi_enabled = false;
+                cfg.ssgi_strength = 0.0;
+            } else if let Ok(f) = v.parse::<f32>() {
+                cfg.ssgi_enabled = f > 0.005;
+                cfg.ssgi_strength = f.clamp(0.0, 1.5);
+            }
+            cfg.sync_preset_label();
+        }
+        if let Ok(tess_str) = std::env::var("ZAKURO_POSTFX_TESS") {
+            cfg.tess_mode = match tess_str.trim().to_ascii_lowercase().as_str() {
+                "off" | "0" | "false" => zakuro_gpu::MeshTessMode::Off,
+                "ultra" | "high" | "2" => zakuro_gpu::MeshTessMode::Ultra,
+                _ => zakuro_gpu::MeshTessMode::Balanced,
+            };
+            cfg.sync_preset_label();
+        }
+        zakuro_gpu::set_post_fx_config(cfg);
+    }
+    if let Ok(mode_str) = std::env::var("ZAKURO_POSTFX_SCENE_MODE") {
+        let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+            "land" => zakuro_gpu::PostFxSceneMode::LandBattle,
+            "air" => zakuro_gpu::PostFxSceneMode::AirBattle,
+            "menu" => zakuro_gpu::PostFxSceneMode::Menu2d,
+            _ => zakuro_gpu::PostFxSceneMode::Showcase,
+        };
+        zakuro_gpu::set_post_fx_scene_mode(mode);
+        let battle = matches!(mode, zakuro_gpu::PostFxSceneMode::AirBattle | zakuro_gpu::PostFxSceneMode::LandBattle);
+        game.system.gpu.set_in_play(battle);
+        let flags = game.system.gpu.flags();
+        flags.in_battle.store(battle, std::sync::atomic::Ordering::Relaxed);
+        flags.active_battle.store(battle, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Ok(state_path) = std::env::var("ZAKURO_HEADLESS_STATE") {
+        if let Ok(bytes) = std::fs::read(&state_path) {
+            if let Err(err) = game.system.load_state(&bytes) {
+                eprintln!("headless load_state failed ({state_path}): {err}");
+            } else {
+                println!("headless loaded state: {state_path}");
+            }
+        }
+    }
     let start = Instant::now();
     let mut outcome = FrameOutcome::Completed;
     let mut ran = 0;
@@ -975,6 +1048,16 @@ fn run_headless(game: &mut Running, frames: u64) {
         ran += 1;
         if outcome != FrameOutcome::Completed {
             break;
+        }
+    }
+    if let Ok(png_path) = std::env::var("ZAKURO_HEADLESS_PNG") {
+        let (pixels, w, h) = game.system.read_screen_scaled(Screen::Top);
+        if let Some(img) = image::RgbaImage::from_raw(w, h, (*pixels).clone()) {
+            if let Err(err) = img.save(&png_path) {
+                eprintln!("headless png save failed ({png_path}): {err}");
+            } else {
+                println!("headless saved top screen {w}x{h} -> {png_path}");
+            }
         }
     }
     let elapsed = start.elapsed();
@@ -2111,6 +2194,11 @@ struct App {
     /// debouncing `absolute_pointer_aim` so normal mice re-entering a window do not
     /// unlock the cursor grab on the first 1-2 events.
     abs_pointer_streak: u8,
+    /// Target client-space physical coordinates of an in-flight `set_cursor_position`
+    /// center-warp (used on Windows for Precision Touchpad / `CursorMoved`-only infinite look).
+    pending_cursor_warp: Option<(f32, f32)>,
+    /// Last time the Windows cursor lock was verified alive during active battle aim.
+    last_grab_check: Instant,
     /// true when the player manually turned mouse aim off with `1` until `2`/`3` or mode change.
     manual_aim_off: bool,
     /// frames in a row merged KBM+gamepad aim deltas sat untaken in `host_mailbox`.
@@ -2937,6 +3025,36 @@ fn bump_absolute_pointer_streak(streak: &mut u8, has_abs_delta: bool) -> bool {
     }
 }
 
+/// Chooses the OS cursor grab mode for active mouse aim.
+/// On Windows, even `CursorMoved`-only pointers (e.g. Precision Touchpads) stay `Confined`
+/// inside the inset client area and warp back to center so camera turns never hit the window frame.
+fn preferred_cursor_grab_mode(aiming: bool, absolute_pointer_aim: bool, is_windows: bool) -> CursorGrabMode {
+    if !aiming {
+        return CursorGrabMode::None;
+    }
+    if absolute_pointer_aim {
+        if is_windows {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        }
+    } else {
+        CursorGrabMode::Locked
+    }
+}
+
+/// Returns true and consumes `pending` when a `CursorMoved` event matches the client-space
+/// coordinates of our own recent `set_cursor_position` center-warp.
+fn is_synthetic_cursor_warp(pending: &mut Option<(f32, f32)>, pos: (f32, f32)) -> bool {
+    if let Some((wx, wy)) = *pending {
+        if (pos.0 - wx).abs() <= 3.0 && (pos.1 - wy).abs() <= 3.0 {
+            *pending = None;
+            return true;
+        }
+    }
+    false
+}
+
 /// pauses only a game the player had not paused, and keeps the aim when the
 /// mouse is to be taken back.
 fn leave(pause: bool, already_paused: bool, aim: Option<AimMode>, recapture: bool) -> Away {
@@ -3286,6 +3404,7 @@ impl ApplicationHandler for App {
                 kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
                 kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
                 kiu_common::set_air_fov_offset(self.settings.air_fov_offset);
+                zakuro_gpu::set_post_fx_config(self.settings.post_fx);
                 backend.set_scaling(self.settings.filter.screens(), self.settings.integer_scale);
                 backend.set_stereo(self.settings.stereo());
                 backend.set_vsync(self.settings.vsync);
@@ -3423,6 +3542,7 @@ impl ApplicationHandler for App {
                 self.cursor_inside = false;
                 self.has_cursor = false;
                 self.abs_pointer_streak = 0;
+                self.pending_cursor_warp = None;
                 // Preserve the original `Away` across duplicate `Focused(false)` events
                 // (common on Wayland Overview / Alt+Tab / popups) so recapture is not lost.
                 if was_focused {
@@ -3446,6 +3566,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(true) => {
                 self.focused = true;
                 self.abs_pointer_streak = 0;
+                self.pending_cursor_warp = None;
                 self.gamepads.discard_gyro_delta();
                 let away = std::mem::take(&mut self.away);
                 if away.paused {
@@ -3453,6 +3574,8 @@ impl ApplicationHandler for App {
                 }
                 if away.aim.is_some() && self.game.is_some() && !self.menus_blocking_game() {
                     self.set_mouse_aim(away.aim);
+                } else if !self.menus_blocking_game() && !self.last_prompt_gamepad {
+                    self.maybe_engage_battle_mouse_aim();
                 }
                 self.sync_cursor_visibility();
             }
@@ -3463,7 +3586,13 @@ impl ApplicationHandler for App {
                 if self.pending_windowed_restore.as_ref().is_some_and(|p| Instant::now() >= p.until) {
                     self.pending_windowed_restore = None;
                 }
-                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim {
+                if self.focused
+                    && preferred_cursor_grab_mode(
+                        self.keyboard.aiming(),
+                        self.absolute_pointer_aim,
+                        cfg!(target_os = "windows"),
+                    ) != CursorGrabMode::None
+                {
                     self.reapply_cursor_grab();
                 }
             }
@@ -3564,7 +3693,13 @@ impl ApplicationHandler for App {
                 if let Some(backend) = &mut self.backend {
                     backend.resize(size.width, size.height);
                 }
-                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim {
+                if self.focused
+                    && preferred_cursor_grab_mode(
+                        self.keyboard.aiming(),
+                        self.absolute_pointer_aim,
+                        cfg!(target_os = "windows"),
+                    ) != CursorGrabMode::None
+                {
                     self.reapply_cursor_grab();
                 }
             }
@@ -3628,7 +3763,14 @@ impl ApplicationHandler for App {
                         self.manual_aim_off = false;
                     }
                     self.maybe_engage_battle_mouse_aim();
-                    if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim && self.cursor_grab_pending {
+                    if self.focused
+                        && preferred_cursor_grab_mode(
+                            self.keyboard.aiming(),
+                            self.absolute_pointer_aim,
+                            cfg!(target_os = "windows"),
+                        ) != CursorGrabMode::None
+                        && self.cursor_grab_pending
+                    {
                         self.reapply_cursor_grab();
                     }
                 }
@@ -3925,7 +4067,14 @@ impl ApplicationHandler for App {
             WindowEvent::CursorEntered { .. } => {
                 self.cursor_inside = true;
                 self.abs_pointer_streak = 0;
-                if self.focused && self.keyboard.aiming() && !self.absolute_pointer_aim && self.cursor_grab_pending {
+                if self.focused
+                    && preferred_cursor_grab_mode(
+                        self.keyboard.aiming(),
+                        self.absolute_pointer_aim,
+                        cfg!(target_os = "windows"),
+                    ) != CursorGrabMode::None
+                    && self.cursor_grab_pending
+                {
                     self.reapply_cursor_grab();
                 }
                 self.sync_cursor_visibility();
@@ -3941,9 +4090,15 @@ impl ApplicationHandler for App {
                 self.menu_hover.clear();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let next = (position.x as f32, position.y as f32);
+                if is_synthetic_cursor_warp(&mut self.pending_cursor_warp, next) {
+                    self.cursor = next;
+                    self.has_cursor = true;
+                    self.cursor_inside = true;
+                    return;
+                }
                 let prev = self.cursor;
                 let had_cursor = self.has_cursor;
-                let next = (position.x as f32, position.y as f32);
                 let moved = had_cursor
                     && ((next.0 - prev.0).abs() > 0.0 || (next.1 - prev.1).abs() > 0.0);
                 self.cursor = next;
@@ -3960,8 +4115,8 @@ impl ApplicationHandler for App {
                     && !self.absolute_pointer_aim
                 {
                     self.absolute_pointer_aim = true;
-                    // If aim is already active with a locked grab, switch to unlocked hidden cursor
-                    // immediately so X11/Wayland/Gamescope stop clamping absolute pointer updates.
+                    // On X11/Wayland/Gamescope switch to unlocked hidden cursor; on Windows keep
+                    // confined + center-warp so touchpads/absolute pointers never hit the frame.
                     if let Some(mode) = self.keyboard.aim_mode() {
                         self.set_mouse_aim(Some(mode));
                     }
@@ -3978,6 +4133,35 @@ impl ApplicationHandler for App {
                             let (speed, inv_x, inv_y) = self.mouse_aim_params();
                             let (x, y) = aim_delta(delta, speed, inv_x, inv_y);
                             self.keyboard.aim_by(x, y);
+                        }
+                    }
+                }
+                // Windows self-healing cursor lock & infinite-turn touchpad re-centering:
+                // - If locked raw-mouse aim ever drifted >6px from window center (e.g. OS/overlay
+                //   dropped `ClipCursor`), immediately snap `ClipCursor` + `SetCursorPos` back on.
+                // - If `CursorMoved`-only aim (e.g. Precision Touchpad) moved >12px from center,
+                //   warp straight back to window center so 360-degree Land Battle turning never
+                //   reaches the window frame or screen edge.
+                #[cfg(target_os = "windows")]
+                if self.focused && self.keyboard.aiming() && !self.menus_blocking_game() {
+                    if let Some(window) = &self.window {
+                        let size = window.inner_size();
+                        if size.width > 32 && size.height > 32 {
+                            let cx = (size.width / 2) as f32;
+                            let cy = (size.height / 2) as f32;
+                            let dx_c = (next.0 - cx).abs();
+                            let dy_c = (next.1 - cy).abs();
+                            if !self.absolute_pointer_aim {
+                                if dx_c > 6.0 || dy_c > 6.0 {
+                                    self.reapply_cursor_grab();
+                                }
+                            } else if dx_c > 12.0 || dy_c > 12.0 {
+                                let target = winit::dpi::PhysicalPosition::new(cx as f64, cy as f64);
+                                if window.set_cursor_position(target).is_ok() {
+                                    self.pending_cursor_warp = Some((cx, cy));
+                                    self.cursor = (cx, cy);
+                                }
+                            }
                         }
                     }
                 }
@@ -4034,6 +4218,7 @@ impl ApplicationHandler for App {
             };
             self.last_relative_motion = Some(Instant::now());
             self.abs_pointer_streak = 0;
+            self.pending_cursor_warp = None;
             self.gamepad_hid_cursor = false;
             if delta.0.hypot(delta.1) > 8.0 && !self.overlay_open() {
                 self.last_prompt_gamepad = false;
@@ -4045,8 +4230,14 @@ impl ApplicationHandler for App {
                     self.set_mouse_aim(Some(mode));
                 }
             }
-            if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
-                self.maybe_engage_battle_mouse_aim();
+            if self.focused && !self.paused && !self.menus_blocking_game() {
+                if self.keyboard.aiming() {
+                    if self.cursor_grab_pending || !self.cursor_inside {
+                        self.reapply_cursor_grab();
+                    }
+                } else if self.cursor_inside || self.active_window_mode.is_fullscreen_like() {
+                    self.maybe_engage_battle_mouse_aim();
+                }
             }
             self.sync_cursor_visibility();
             let (speed, inv_x, inv_y) = self.mouse_aim_params();
@@ -5731,6 +5922,9 @@ impl App {
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
                     self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
+                    if !self.menus_blocking_game() && !self.last_prompt_gamepad {
+                        self.maybe_engage_battle_mouse_aim();
+                    }
                     return;
                 }
                 KeyCode::Escape
@@ -6453,6 +6647,7 @@ impl App {
     fn set_mouse_aim(&mut self, mode: Option<AimMode>) {
         let on = mode.is_some();
         let was_aiming = self.keyboard.aiming();
+        self.pending_cursor_warp = None;
         self.keyboard.set_aim(mode);
         if on {
             self.mouse_down = false;
@@ -6462,36 +6657,57 @@ impl App {
             self.mouse_down = false;
             self.keyboard.touch(None);
         }
+        let grab = preferred_cursor_grab_mode(on, self.absolute_pointer_aim, cfg!(target_os = "windows"));
+        let want_grab = grab != CursorGrabMode::None;
         if let Some(window) = &self.window {
-            let want_grab = on && !self.absolute_pointer_aim;
-            let grab = if want_grab {
-                CursorGrabMode::Locked
-            } else {
-                CursorGrabMode::None
-            };
-            // Windows has no locked mode, confined does there
             let mut ok = window.set_cursor_grab(grab).is_ok();
-            if !ok && want_grab {
+            if !ok && grab == CursorGrabMode::Locked {
                 ok = window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
             }
+            #[cfg(target_os = "windows")]
+            if ok && grab == CursorGrabMode::Confined {
+                let size = window.inner_size();
+                if size.width > 32 && size.height > 32 {
+                    let cx = (size.width / 2) as f32;
+                    let cy = (size.height / 2) as f32;
+                    let target = winit::dpi::PhysicalPosition::new(cx as f64, cy as f64);
+                    if window.set_cursor_position(target).is_ok() {
+                        self.pending_cursor_warp = Some((cx, cy));
+                        self.cursor = (cx, cy);
+                    }
+                }
+            }
             self.cursor_grab_pending = want_grab && (!ok || !self.cursor_inside);
+            self.last_grab_check = Instant::now();
         } else {
-            self.cursor_grab_pending = on && !self.absolute_pointer_aim;
+            self.cursor_grab_pending = want_grab;
         }
         self.sync_cursor_visibility();
     }
 
-    /// Re-asserts a locked/confined cursor grab after pointer entry or click when
-    /// an earlier grab ran before the window/pointer was ready (e.g. Wayland focus
-    /// return where `Focused(true)` precedes `CursorEntered`). Bounces through
-    /// `CursorGrabMode::None` first so `winit`'s Wayland backend does not skip
-    /// re-locking when its cached `user_grab_mode` is already `Locked`.
+    /// Re-asserts a locked/confined cursor grab after pointer entry, click, focus return,
+    /// resize, or OS clip loss. On Wayland, bounces through `CursorGrabMode::None` first so
+    /// `winit`'s backend does not skip re-locking when its cached grab mode is already `Locked`.
+    /// On Windows, re-applies the target mode directly so there is never an unlocked gap.
     fn reapply_cursor_grab(&mut self) {
         let Some(window) = &self.window else { return };
+        let want = preferred_cursor_grab_mode(
+            self.keyboard.aiming(),
+            self.absolute_pointer_aim,
+            cfg!(target_os = "windows"),
+        );
+        if want == CursorGrabMode::None {
+            self.cursor_grab_pending = false;
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
         let _ = window.set_cursor_grab(CursorGrabMode::None);
-        let ok = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
-            || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+        let mut ok = window.set_cursor_grab(want).is_ok();
+        if !ok && want == CursorGrabMode::Locked {
+            ok = window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+        }
         self.cursor_grab_pending = !ok;
+        self.last_grab_check = Instant::now();
     }
 
     /// Synchronizes OS cursor visibility with active mouse aim, menu/pause overlays,
@@ -7395,6 +7611,7 @@ impl App {
         kiu_common::set_land_camera_distance(self.settings.land_camera_distance);
         kiu_common::set_land_fov_offset(self.settings.land_fov_offset);
         kiu_common::set_air_fov_offset(self.settings.air_fov_offset);
+        zakuro_gpu::set_post_fx_config(self.settings.post_fx);
         self.apply_volume();
         self.apply_layout();
         self.sync_button_prompts();
@@ -9224,6 +9441,28 @@ impl App {
                     }
                 }
             }
+            // If the player returned to live battle (e.g. closed Settings via `X`, loaded a save
+            // state, or unpaused) while keyboard/mouse is active, automatically re-engage & lock.
+            if !self.keyboard.aiming()
+                && !self.manual_aim_off
+                && !self.paused
+                && !self.gamepads.is_active()
+                && !self.last_prompt_gamepad
+                && self.keyboard.game_aim_mode().is_some()
+            {
+                self.maybe_engage_battle_mouse_aim();
+            }
+            // Windows periodic self-healing guard: if Windows OS, a screenshot tool, or an
+            // overlay silently cleared `ClipCursor`, restore it promptly with zero overhead
+            // when the clip rect already matches.
+            #[cfg(target_os = "windows")]
+            if self.keyboard.aiming()
+                && !self.paused
+                && (self.cursor_grab_pending
+                    || self.last_grab_check.elapsed() >= Duration::from_millis(200))
+            {
+                self.reapply_cursor_grab();
+            }
         }
 
         let win_size = self.window.as_ref().map(|w| w.inner_size());
@@ -9371,6 +9610,27 @@ impl App {
             }
             self.keyboard.set_in_vehicle(in_battle_controls && game.game_mode == input::GAME_VEHICLE);
             self.keyboard.set_on_foot(on_foot);
+            let post_fx_scene = if !is_kiu {
+                zakuro_gpu::PostFxSceneMode::Showcase
+            } else if matches!(
+                game.kiu.layout,
+                zakuro_gpu::ScreenLayout::FileSelect
+                    | zakuro_gpu::ScreenLayout::NewFileProfile
+                    | zakuro_gpu::ScreenLayout::ModeSelect
+                    | zakuro_gpu::ScreenLayout::ChapterSelect
+                    | zakuro_gpu::ScreenLayout::BottomOnly
+            ) {
+                zakuro_gpu::PostFxSceneMode::Menu2d
+            } else if game.game_mode == input::GAME_FLYING && game.out_of_play <= IN_PLAY_QUIET {
+                zakuro_gpu::PostFxSceneMode::AirBattle
+            } else if matches!(game.game_mode, input::GAME_ON_FOOT | input::GAME_VEHICLE)
+                && game.out_of_play <= IN_PLAY_QUIET
+            {
+                zakuro_gpu::PostFxSceneMode::LandBattle
+            } else {
+                zakuro_gpu::PostFxSceneMode::Showcase
+            };
+            zakuro_gpu::set_post_fx_scene_mode(post_fx_scene);
             self.keyboard.set_sprint_latched(self.sprint.is_toggled());
             self.gamepads.set_menu_dpad(is_kiu && !in_battle_controls);
             // the gyro points at the game's menus (not at this app's own windows)
@@ -9580,6 +9840,10 @@ impl App {
                 &mut self.aim_untaken,
                 merged_aim,
             );
+            let z_target_now = merged_aim.is_some_and(|c| {
+                matches!(c.mark, input::MOUSE_LOOK_RECENTER | input::MOUSE_LOOK_HOLD)
+            });
+            zakuro_gpu::set_post_fx_z_target(z_target_now);
             let kb_sprint_pressed = self.keyboard.take_sprint_press();
             let kb_dodge_pressed = self.keyboard.take_dodge_press();
             let (active_sprint_mode, sprint_button_held) = resolve_active_sprint(
@@ -12276,6 +12540,21 @@ mod tests {
             assert!(!bump_absolute_pointer_streak(&mut streak, true));
         }
         assert!(bump_absolute_pointer_streak(&mut streak, true));
+    }
+
+    #[test]
+    fn windows_cursor_grab_stays_confined_and_filters_synthetic_warp() {
+        assert_eq!(preferred_cursor_grab_mode(false, false, true), CursorGrabMode::None);
+        assert_eq!(preferred_cursor_grab_mode(true, false, true), CursorGrabMode::Locked);
+        assert_eq!(preferred_cursor_grab_mode(true, true, true), CursorGrabMode::Confined);
+        assert_eq!(preferred_cursor_grab_mode(true, true, false), CursorGrabMode::None);
+
+        let mut pending = Some((640.0, 360.0));
+        assert!(!is_synthetic_cursor_warp(&mut pending, (680.0, 360.0)));
+        assert!(pending.is_some());
+        assert!(is_synthetic_cursor_warp(&mut pending, (641.0, 359.5)));
+        assert!(pending.is_none());
+        assert!(!is_synthetic_cursor_warp(&mut pending, (640.0, 360.0)));
     }
 
     #[test]

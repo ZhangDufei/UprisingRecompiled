@@ -273,6 +273,7 @@ enum ReplayOp {
         depth: usize,
         depth_map: DepthMap,
         reversed_depth: bool,
+        shadow: Option<post_fx_vk::ShadowReplaySnapshot>,
     },
 }
 
@@ -4974,7 +4975,11 @@ impl Hardware {
             (s.width * s.scale, s.height * s.scale, s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
         };
         if self.surfaces[index].twin.is_none() {
-            let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
+            let (format, usage, aspect) = surface_image(
+                kind,
+                self.depth_format,
+                self.depth_samples || self.depth_post_fx_sampled,
+            );
             let image = self.image(width, height, format, usage, aspect)?;
             self.surfaces[index].twin = Some(image);
         }
@@ -8256,7 +8261,7 @@ impl Hardware {
             if let Err(error) = self.apply_post_fx_surface(source, false, "display_transfer") {
                 log::error!("3D post-fx failed: {error}");
             }
-            if twinned {
+            if twinned && self.surfaces[source].twinned {
                 if let Err(error) = self.apply_post_fx_surface(source, true, "display_transfer_twin") {
                     log::error!("3D post-fx (twin) failed: {error}");
                 }
@@ -8538,11 +8543,13 @@ impl Hardware {
     }
 
     /// like `holds`, and also keeps a GPU copy when the surface was already
-    /// written back to guest memory (`dirty == None`) while still carrying an
-    /// active interpolated twin whose covered rows in guest memory remain
+    /// written back to guest memory (`dirty == None`) while either carrying an
+    /// active interpolated twin or rendering at an upscaled resolution
+    /// (`scale > 1`), as long as its covered rows in guest memory remain
     /// unchanged since write-back. Without this, a self-sampling post-process
-    /// pass after a sync falls back to a static CPU texture upload of `now`,
-    /// overwriting the interpolated twin with uninterpolated pixels.
+    /// pass after a sync falls back to a static 1x CPU texture upload of `now`,
+    /// overwriting the interpolated twin with uninterpolated pixels and
+    /// crushing upscaled 3D frames back down to 1x nearest-neighbor blocks.
     pub(crate) fn holds_in<M: GpuMemory>(&self, memory: &mut M, texture: &DrawnTexture) -> bool {
         let Some((index, row, _)) = self.holds_surface(texture) else { return false };
         let surface = &self.surfaces[index];
@@ -8554,7 +8561,7 @@ impl Hardware {
                 && self.twins
                 && !self.replay_slots[self.replay_build].overflowed
                 && self.replay_slots[self.replay_build].is_twinned(index));
-        if !has_twin {
+        if !has_twin && surface.scale <= 1 {
             return false;
         }
         let covered_rows = (surface.height - row).min(texture.height);
@@ -9153,7 +9160,11 @@ impl Hardware {
             (s.width * s.scale, s.height * s.scale, s.width * s.twin_scale, s.height * s.twin_scale, s.kind)
         };
         if self.surfaces[index].twin.is_none() {
-            let (format, usage, aspect) = surface_image(kind, self.depth_format, self.depth_samples);
+            let (format, usage, aspect) = surface_image(
+                kind,
+                self.depth_format,
+                self.depth_samples || self.depth_post_fx_sampled,
+            );
             let image = self.image(width, height, format, usage, aspect)?;
             self.surfaces[index].twin = Some(image);
         }
@@ -9793,9 +9804,9 @@ impl Hardware {
                         self.upright_image(*target, true)?;
                     }
                 }
-                ReplayOp::PostFx { color, depth, depth_map, reversed_depth } => {
+                ReplayOp::PostFx { color, depth, depth_map, reversed_depth, shadow } => {
                     close_pass(self, &mut into);
-                    if let Err(error) = self.run_post_fx_explicit(*color, *depth, *depth_map, *reversed_depth, true, "replay") {
+                    if let Err(error) = self.run_post_fx_explicit(*color, *depth, *depth_map, *reversed_depth, true, "replay", *shadow) {
                         log::error!("3D post-fx (replay) failed: {error}");
                     }
                 }
@@ -12688,6 +12699,134 @@ mod tests {
         assert_eq!(off, 0);
         assert_eq!(hw.ring.size, RING_INITIAL * 2);
         assert_eq!(hw.ring_target_size, RING_INITIAL * 2);
+    }
+
+    #[test]
+    fn twin_and_replay_post_fx_keep_sampled_depth_and_match_real_frame() {
+        let _guard = HD_VK_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(device) = own_device() else { return };
+        let mut hw = Hardware::with_device(Arc::new(device), true, None).expect("hardware");
+        if !hw.depth_post_fx_sampled {
+            return;
+        }
+        // Simulate desktop Vulkan (depth_blits=true -> depth_samples=false, depth_post_fx_sampled=true).
+        hw.depth_samples = false;
+
+        let saved_cfg = crate::post_fx_config();
+        let saved_mode = crate::post_fx_scene_mode();
+        let mut cfg = crate::PostFxConfig::from_preset(crate::PostFxPreset::Cinematic);
+        cfg.shadow_mode = crate::ShadowMode::Full3d;
+        cfg.dof_mode = crate::DofMode::Off;
+        crate::set_post_fx_config(cfg);
+        crate::set_post_fx_scene_mode(crate::PostFxSceneMode::LandBattle);
+
+        struct Mem(Vec<u8>);
+        impl GpuMemory for Mem {
+            fn read(&mut self, addr: u32, out: &mut [u8]) {
+                let start = addr as usize;
+                let n = out.len().min(self.0.len().saturating_sub(start));
+                out[..n].copy_from_slice(&self.0[start..start + n]);
+            }
+            fn write(&mut self, addr: u32, data: &[u8]) {
+                let start = addr as usize;
+                if start + data.len() <= self.0.len() {
+                    self.0[start..start + data.len()].copy_from_slice(data);
+                }
+            }
+        }
+        const W: u32 = 240;
+        const H: u32 = 400;
+        const COLOR_ADDR: u32 = 0x0000_0000;
+        const DEPTH_ADDR: u32 = 0x0010_0000;
+        const OUT_ADDR: u32 = 0x0020_0000;
+        let mut mem = Mem(vec![0u8; 0x0030_0000]);
+        let mut px_color = [0u8; 4];
+        ColorFormat::Rgba8.encode([160, 190, 210, 255], &mut px_color);
+        for i in 0..(W * H) as usize {
+            let at = COLOR_ADDR as usize + i * 4;
+            mem.0[at..at + 4].copy_from_slice(&px_color);
+            // Mid-range 24-bit depth (0x800000 -> ~0.5) so scene is valid 3D geometry.
+            let dat = DEPTH_ADDR as usize + i * 4;
+            mem.0[dat..dat + 4].copy_from_slice(&[0x00, 0x00, 0x80, 0x00]);
+        }
+
+        // 1. Test 60 FPS `make_twin` path (`twins = true, replay_mode = false`) + `apply_post_fx_for_addr`.
+        hw.set_replay_mode(false);
+        hw.set_twins(true);
+        hw.begin().expect("begin");
+        let color_idx = hw.surface(&mut mem, COLOR_ADDR, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("color");
+        let depth_idx = hw.surface(&mut mem, DEPTH_ADDR, (W, H), Kind::Depth(4), true).expect("depth");
+        hw.make_twin(color_idx).expect("make_twin color");
+        hw.make_twin(depth_idx).expect("make_twin depth");
+        assert!(
+            hw.surfaces[depth_idx].twin.as_ref().and_then(|t| t.depth_views).is_some(),
+            "make_twin depth buffer must retain SAMPLED depth_views when depth_post_fx_sampled is true"
+        );
+        hw.surfaces[color_idx].depth_3d_draws = 12;
+        hw.surfaces[color_idx].paired_depth = Some((depth_idx, DepthMap { scale: -1.0, offset: 0.0, w_buffer: false }, false));
+
+        hw.apply_post_fx_for_addr(COLOR_ADDR).expect("apply_post_fx_for_addr");
+        assert!(hw.surfaces[color_idx].post_fx_applied);
+
+        let xfer = Transfer {
+            input: COLOR_ADDR,
+            output: OUT_ADDR,
+            input_width: W,
+            output_width: W,
+            output_height: H,
+            copy: (W, H),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: ColorFormat::Rgba8,
+            output_format: ColorFormat::Rgba8,
+        };
+        assert!(hw.display_transfer(&mut mem, &xfer).expect("display_transfer 60fps"));
+        let screen = hw.screen(OUT_ADDR, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen 60fps");
+        let (real_px, _) = hw.upright_pixels(screen, false).expect("real pixels");
+        let (twin_px, _) = hw.upright_pixels(screen, true).expect("twin pixels");
+        let max_diff_60 = real_px.iter().zip(&twin_px).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(
+            max_diff_60 <= 2,
+            "60 FPS twin frame Post-FX diverged from real frame (max_diff={max_diff_60}) — 30 Hz strobe regression!"
+        );
+        // Confirm Post-FX actually transformed the raw [160, 190, 210] pixels (not a no-op bypass!).
+        assert_ne!(&real_px[0..3], &[160, 190, 210], "real frame should be post-processed");
+
+        // 2. Test high-FPS `replay_ensure_twin` + `ReplayOp::PostFx` path (`replay_mode = true`).
+        let mut hw2 = Hardware::with_device(Arc::new(own_device().expect("device 2")), true, None).expect("hardware 2");
+        hw2.depth_samples = false;
+        hw2.set_replay_mode(true);
+        hw2.set_twins(true);
+        hw2.begin().expect("begin 2");
+        let c2 = hw2.surface(&mut mem, COLOR_ADDR, (W, H), Kind::Color(ColorFormat::Rgba8), true).expect("color 2");
+        let d2 = hw2.surface(&mut mem, DEPTH_ADDR, (W, H), Kind::Depth(4), true).expect("depth 2");
+        hw2.replay_ensure_twin(c2).expect("replay twin color");
+        hw2.replay_ensure_twin(d2).expect("replay twin depth");
+        assert!(
+            hw2.surfaces[d2].twin.as_ref().and_then(|t| t.depth_views).is_some(),
+            "replay_ensure_twin depth buffer must retain SAMPLED depth_views when depth_post_fx_sampled is true"
+        );
+        hw2.surfaces[c2].depth_3d_draws = 12;
+        hw2.surfaces[c2].paired_depth = Some((d2, DepthMap { scale: -1.0, offset: 0.0, w_buffer: false }, false));
+        hw2.apply_post_fx_for_addr(COLOR_ADDR).expect("apply_post_fx_for_addr replay");
+        let _ = hw2.stage(64, 16).expect("stage");
+        hw2.replay_slots[hw2.replay_build].batch_dirty = true;
+        assert!(hw2.display_transfer(&mut mem, &xfer).expect("display_transfer replay"));
+        let screen2 = hw2.screen(OUT_ADDR, (W, H), W, ColorFormat::Rgba8, &[]).expect("screen replay");
+        assert!(hw2.commit_replay_frame(), "commit replay");
+        assert!(hw2.replay_between(0.5).expect("replay_between"));
+        let (real_px2, _) = hw2.upright_pixels(screen2, false).expect("real pixels 2");
+        let (rep_px2, _) = hw2.replay_pixels(screen2).expect("replay pixels 2");
+        let max_diff_replay = real_px2.iter().zip(&rep_px2).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(
+            max_diff_replay <= 2,
+            "High-FPS replay Post-FX diverged from real frame (max_diff={max_diff_replay})!"
+        );
+
+        crate::set_post_fx_config(saved_cfg);
+        crate::set_post_fx_scene_mode(saved_mode);
     }
 }
 

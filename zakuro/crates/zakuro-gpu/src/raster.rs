@@ -18997,6 +18997,37 @@ pub(crate) mod tests {
         assert!(!hardware.holds_in(&mut memory, &texture));
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn holds_in_preserves_scaled_surface_after_sync_until_memory_changes() {
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        hardware.set_scale(2);
+        let mut registers = target_registers();
+        sized(&mut registers, 240, 400);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ConsoleMemory::default();
+
+        // Draw into a 2x-scaled 240x400 target without twinning active.
+        rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+        let hardware = resources.hardware.as_mut().unwrap();
+        let texture = DrawnTexture { addr: COLOR, width: 240, height: 400, format: ColorFormat::Rgba8 };
+        assert!(hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // After a CPU memory sync write-back clears `dirty`, `holds_in` must still keep
+        // the crisp 2x GPU surface while guest memory remains untouched since write-back.
+        hardware.sync(&mut memory, COLOR, 240 * 400 * 4).unwrap();
+        assert!(!hardware.holds(&texture));
+        assert!(hardware.holds_in(&mut memory, &texture));
+
+        // Once guest memory changes, `holds_in` must fall back cleanly to guest memory.
+        let mut green = [0u8; 4];
+        ColorFormat::Rgba8.encode([0, 255, 0, 255], &mut green);
+        memory.write(COLOR, &green);
+        assert!(!hardware.holds_in(&mut memory, &texture));
+    }
+
     /// a quad covering x from `x.0` to `x.1` and y from `y.0` to `y.1` in
     /// normalized device coordinates, as a list of two triangles.
     fn quad(x: (f32, f32), y: (f32, f32), color: Vec4) -> Vec<Vertex> {

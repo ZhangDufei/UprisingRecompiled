@@ -1067,6 +1067,20 @@ fn run_headless(game: &mut Running, frames: u64) {
             }
         }
     }
+    let headless_interp_replay = if let Ok(interp_mode) = std::env::var("ZAKURO_HEADLESS_INTERP") {
+        let m = interp_mode.trim().to_ascii_lowercase();
+        if m != "off" && m != "0" && m != "false" {
+            let use_replay = m == "replay";
+            game.system.set_interpolation(true);
+            game.system.set_interpolation_replay(use_replay);
+            game.system.gpu.flags().skip_screen_sync.store(true, std::sync::atomic::Ordering::Relaxed);
+            use_replay
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let start = Instant::now();
     let mut outcome = FrameOutcome::Completed;
     let mut ran = 0;
@@ -1082,8 +1096,27 @@ fn run_headless(game: &mut Running, frames: u64) {
             break;
         }
     }
+    if let Ok(twin_png_path) = std::env::var("ZAKURO_HEADLESS_TWIN_PNG") {
+        if headless_interp_replay {
+            let _ = game.system.gpu.replay_between(0.5);
+        }
+        if let Some((pixels, w, h)) = game.system.upright_screen(Screen::Top, true) {
+            if let Some(img) = image::RgbaImage::from_raw(w, h, (*pixels).clone()) {
+                if let Err(err) = img.save(&twin_png_path) {
+                    eprintln!("headless twin png save failed ({twin_png_path}): {err}");
+                } else {
+                    println!("headless saved twin screen {w}x{h} -> {twin_png_path}");
+                }
+            }
+        } else {
+            eprintln!("headless twin screen not available");
+        }
+    }
     if let Ok(png_path) = std::env::var("ZAKURO_HEADLESS_PNG") {
-        let (pixels, w, h) = game.system.read_screen_scaled(Screen::Top);
+        let (pixels, w, h) = game
+            .system
+            .upright_screen(Screen::Top, false)
+            .unwrap_or_else(|| game.system.read_screen_scaled(Screen::Top));
         if let Some(img) = image::RgbaImage::from_raw(w, h, (*pixels).clone()) {
             if let Err(err) = img.save(&png_path) {
                 eprintln!("headless png save failed ({png_path}): {err}");
@@ -4402,7 +4435,12 @@ impl App {
                 .filter_map(|(id, names)| Some((u64::from_str_radix(id, 16).ok()?, names.clone())))
                 .collect(),
             resolution: self.options.resolution.unwrap_or(self.settings.resolution).clamp(1, zakuro_gpu::MAX_SCALE),
-            device: self.backend.as_ref().and_then(Backend::shared_device),
+            device: self.backend.as_ref().and_then(Backend::shared_device).or_else(|| {
+                if std::env::var_os("ZAKURO_HEADLESS_TWIN_PNG").is_some() {
+                    return zakuro_gpu::SharedDevice::new().ok().map(std::sync::Arc::new);
+                }
+                None
+            }),
             username: self.nickname(),
             console_id: self.settings.console_id,
             slider_3d: self.settings.slider_3d(),

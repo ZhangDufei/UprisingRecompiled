@@ -98,6 +98,18 @@ struct ShadowMatrices {
     shadow_depth_half: f32,
 }
 
+/// Immutable shadow state captured on the real frame so interpolated twin / replay
+/// frames apply identical 3D shadow maps, contact shadows, and indoor-room weighting
+/// without 30 Hz shadow strobing.
+#[derive(Clone, Copy)]
+pub(super) struct ShadowReplaySnapshot {
+    camera_proj: [[f32; 4]; 4],
+    mats: ShadowMatrices,
+    sun_dir: [f32; 3],
+    is_indoor_baked: bool,
+    has_shadow_map: bool,
+}
+
 /// Per-frame 3D camera projection, live sun light, and shadow-casting draws.
 pub(super) struct ShadowFrame {
     camera_proj: Option<[[f32; 4]; 4]>,
@@ -133,6 +145,9 @@ pub(super) struct ShadowFrame {
     prerendered_sun_dir: Option<[f32; 3]>,
     prerendered_casters: usize,
     prerendered_indoor: bool,
+    /// Most recent real frame's resolved shadow snapshot, reused by interpolated twin frames
+    /// (`portraits_twin` / `display_transfer_twin`) so shadows never strobe ON/OFF at 30 Hz.
+    last_rendered: Option<ShadowReplaySnapshot>,
 }
 
 impl Default for ShadowFrame {
@@ -161,6 +176,7 @@ impl Default for ShadowFrame {
             prerendered_sun_dir: None,
             prerendered_casters: 0,
             prerendered_indoor: false,
+            last_rendered: None,
         }
     }
 }
@@ -204,6 +220,7 @@ impl ShadowFrame {
         self.last_sun_dir = None;
         self.last_indoor_baked = false;
         self.last_world_proj = None;
+        self.last_rendered = None;
     }
 
     /// Detects enclosed indoor rooms whose static walls/floor/ceiling use baked lightmaps
@@ -242,6 +259,7 @@ pub(super) struct PostFxRuntime {
     pipelines: Option<PostFxPipelines>,
     targets: Vec<PostFxTargetSet>,
     state_buf: Option<Buffer>,
+    state_initialized: bool,
     shadow_ubo: Option<Buffer>,
     shadow_map: Option<Image>,
     shadow_pipelines: HashMap<vk::ShaderModule, vk::Pipeline>,
@@ -256,6 +274,7 @@ impl Default for PostFxRuntime {
             pipelines: None,
             targets: Vec::new(),
             state_buf: None,
+            state_initialized: false,
             shadow_ubo: None,
             shadow_map: None,
             shadow_pipelines: HashMap::new(),
@@ -1517,7 +1536,16 @@ impl Hardware {
         }) else {
             return Ok(());
         };
-        self.apply_post_fx_surface(index, false, "portraits")
+        self.apply_post_fx_surface(index, false, "portraits")?;
+        // In 60 FPS frame-interpolation mode (`twins && !replay_mode`), `apply_post_fx_surface`
+        // flushes all 3D `twin_draws` via `end_rendering()` and marks `post_fx_applied = true`
+        // so `display_transfer` will not run Post-FX again. Apply the matching Post-FX pass to
+        // the twinned 3D surface right here BEFORE HUD/portraits draw onto it, eliminating the
+        // 30 Hz alternation between post-processed real frames and raw un-tonemapped twin frames!
+        if !self.replay_mode && self.twins && self.surfaces[index].twinned {
+            self.apply_post_fx_surface(index, true, "portraits_twin")?;
+        }
+        Ok(())
     }
 
     /// Runs 3D Post-FX on a top-screen surface (`240x400` tiled) if it has accumulated
@@ -1547,8 +1575,24 @@ impl Hardware {
                 return Ok(());
             }
             self.surfaces[color_idx].post_fx_applied = true;
-            // Record matching replay op when arbitrary-t frame interpolation is building a frame tape.
+            let shadow_snap = self.run_post_fx_explicit(
+                color_idx,
+                depth_idx,
+                depth_map,
+                reversed_depth,
+                false,
+                trigger,
+                None,
+            )?;
+            self.post_fx.shadow_frame.last_rendered = shadow_snap;
+            // Record matching replay op when arbitrary-t frame interpolation is building a frame tape,
+            // capturing the exact real-frame shadow snapshot so replay frames never lose 3D shadows!
             if self.replay_mode && self.twins && !self.replay_slots[self.replay_build].overflowed {
+                if self.replay_slots[self.replay_build].is_twinned(color_idx)
+                    && !self.replay_slots[self.replay_build].is_twinned(depth_idx)
+                {
+                    let _ = self.replay_ensure_twin(depth_idx);
+                }
                 let slot = &mut self.replay_slots[self.replay_build];
                 if slot.is_twinned(color_idx) && slot.is_twinned(depth_idx) {
                     slot.ops.push(ReplayOp::PostFx {
@@ -1556,12 +1600,27 @@ impl Hardware {
                         depth: depth_idx,
                         depth_map,
                         reversed_depth,
+                        shadow: shadow_snap,
                     });
                     slot.bump_gen(color_idx);
                 }
             }
+            return Ok(());
         }
-        self.run_post_fx_explicit(color_idx, depth_idx, depth_map, reversed_depth, twin, trigger)
+        if !self.surfaces[depth_idx].twinned {
+            self.make_twin(depth_idx)?;
+        }
+        let shadow_snap = self.post_fx.shadow_frame.last_rendered;
+        let _ = self.run_post_fx_explicit(
+            color_idx,
+            depth_idx,
+            depth_map,
+            reversed_depth,
+            true,
+            trigger,
+            shadow_snap,
+        )?;
+        Ok(())
     }
 
     /// Executes the full multi-pass Vulkan shadow + compute Post-FX pipeline directly on
@@ -1574,14 +1633,15 @@ impl Hardware {
         reversed_depth: bool,
         twin: bool,
         trigger: &'static str,
-    ) -> Result<(), String> {
+        shadow_override: Option<ShadowReplaySnapshot>,
+    ) -> Result<Option<ShadowReplaySnapshot>, String> {
         let cfg = crate::post_fx_config();
         if !cfg.any_post_fx_pass() {
-            return Ok(());
+            return Ok(None);
         }
         let scene_mode = crate::post_fx_scene_mode();
         if scene_mode == crate::PostFxSceneMode::Menu2d {
-            return Ok(());
+            return Ok(None);
         }
 
         let (surf_w, surf_h, width, height, color_image, color_view) = {
@@ -1590,7 +1650,7 @@ impl Hardware {
             let img = if twin {
                 match &s.twin {
                     Some(t) => t,
-                    None => return Ok(()),
+                    None => return Ok(None),
                 }
             } else {
                 &s.image
@@ -1602,7 +1662,7 @@ impl Hardware {
             (s.width * scale, s.height * scale, active_w, active_h, img.image, img.view)
         };
         if width < 64 || height < 64 {
-            return Ok(());
+            return Ok(None);
         }
 
         let (depth_view, clear_depth, depth_uv_scale) = {
@@ -1611,18 +1671,18 @@ impl Hardware {
             let d_surf_w = ds.width * d_scale;
             let d_surf_h = ds.height * d_scale;
             if d_surf_w < width || d_surf_h < height || d_surf_w != surf_w || d_surf_h != surf_h {
-                return Ok(());
+                return Ok(None);
             }
             let d_img = if twin {
                 match &ds.twin {
                     Some(t) => t,
-                    None => return Ok(()),
+                    None => return Ok(None),
                 }
             } else {
                 &ds.image
             };
             let Some((dv, _)) = d_img.depth_views else {
-                return Ok(());
+                return Ok(None);
             };
             let uv_scale = [width as f32 / d_surf_w as f32, height as f32 / d_surf_h as f32];
             (dv, ds.depth_clear_value, uv_scale)
@@ -1655,56 +1715,104 @@ impl Hardware {
         // Prepare Dual-Layer Dynamic Sun Shadows (Layer 1: 2048x2048 3D PCF Shadow Map,
         // Layer 2: Metric 3D Screen-Space Contact Shadows along exact live REG_LIGHTS sun vector).
         let want_shadows = cfg.shadows_active() && !depth_is_linear && !reversed_depth;
-        let camera_proj = self.post_fx.shadow_frame.camera_proj;
-        let prerendered = if want_shadows && cfg.shadow_map_active() && !twin {
-            self.post_fx.shadow_frame.prerendered_mats
-        } else {
-            None
-        };
-        let (sun_dir, is_indoor_baked) = match self.post_fx.shadow_frame.prerendered_sun_dir {
-            Some(dir) if prerendered.is_some() => (dir, self.post_fx.shadow_frame.prerendered_indoor),
-            _ => self.post_fx.shadow_frame.resolve_shadow_light(scene_mode),
-        };
-        if !twin {
-            self.post_fx.shadow_frame.last_indoor_baked = is_indoor_baked;
-        }
-        let shadow_mats = if want_shadows {
-            prerendered.or_else(|| {
-                camera_proj.and_then(|p| build_shadow_matrices(&p, sun_dir, scene_mode, is_indoor_baked))
-            })
-        } else {
-            None
-        };
-        let shadow_on = shadow_mats.is_some();
-
-        // Execute Layer 1 (2048x2048 3D Shadow Map) ONLY on real frame when Full3d is active.
-        // If Land Battle already pre-rendered casters before a mid-frame submit, reuse that
-        // shadow map and append any newly captured casters from the current batch!
-        let mut rendered_casters = if prerendered.is_some() {
-            self.post_fx.shadow_frame.prerendered_casters
-        } else {
-            0
-        };
-        let mut shadow_map_view = match (prerendered.is_some(), &self.post_fx.shadow_map) {
-            (true, Some(img)) => img.view,
-            _ => self.blank.view,
-        };
-        let mut has_shadow_map = prerendered.is_some() && rendered_casters > 0 && self.post_fx.shadow_map.is_some();
-        if let Some(ref mats) = shadow_mats {
-            if cfg.shadow_map_active() && !twin {
-                match self.render_shadow_map(&mats.shadow_shader, !has_shadow_map, is_indoor_baked) {
-                    Ok(Some((view, count))) => {
-                        shadow_map_view = view;
-                        rendered_casters = rendered_casters.saturating_add(count);
-                        has_shadow_map = rendered_casters > 0;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        log::warn!("3D shadow map pass skipped: {err}");
+        let (camera_proj, sun_dir, is_indoor_baked, shadow_mats, rendered_casters, shadow_map_view, has_shadow_map) =
+            if twin {
+                if let Some(snap) = shadow_override.filter(|_| want_shadows) {
+                    let reuse_sm = cfg.shadow_map_active()
+                        && snap.has_shadow_map
+                        && self.post_fx.shadow_map.is_some();
+                    let sm_view = match (reuse_sm, &self.post_fx.shadow_map) {
+                        (true, Some(img)) => img.view,
+                        _ => self.blank.view,
+                    };
+                    (
+                        Some(snap.camera_proj),
+                        snap.sun_dir,
+                        snap.is_indoor_baked,
+                        Some(snap.mats),
+                        0usize,
+                        sm_view,
+                        reuse_sm,
+                    )
+                } else {
+                    let camera_proj = self.post_fx.shadow_frame.camera_proj;
+                    let (sun_dir, is_indoor_baked) = self.post_fx.shadow_frame.resolve_shadow_light(scene_mode);
+                    let shadow_mats = if want_shadows {
+                        camera_proj.and_then(|p| build_shadow_matrices(&p, sun_dir, scene_mode, is_indoor_baked))
+                    } else {
+                        None
+                    };
+                    (camera_proj, sun_dir, is_indoor_baked, shadow_mats, 0usize, self.blank.view, false)
+                }
+            } else {
+                let camera_proj = self.post_fx.shadow_frame.camera_proj;
+                let prerendered = if want_shadows && cfg.shadow_map_active() {
+                    self.post_fx.shadow_frame.prerendered_mats
+                } else {
+                    None
+                };
+                let (sun_dir, is_indoor_baked) = match self.post_fx.shadow_frame.prerendered_sun_dir {
+                    Some(dir) if prerendered.is_some() => (dir, self.post_fx.shadow_frame.prerendered_indoor),
+                    _ => self.post_fx.shadow_frame.resolve_shadow_light(scene_mode),
+                };
+                self.post_fx.shadow_frame.last_indoor_baked = is_indoor_baked;
+                let shadow_mats = if want_shadows {
+                    prerendered.or_else(|| {
+                        camera_proj.and_then(|p| build_shadow_matrices(&p, sun_dir, scene_mode, is_indoor_baked))
+                    })
+                } else {
+                    None
+                };
+                // Execute Layer 1 (2048x2048 3D Shadow Map) on the real frame when Full3d is active.
+                // If Land Battle already pre-rendered casters before a mid-frame submit, reuse that
+                // shadow map and append any newly captured casters from the current batch!
+                let mut rendered_casters = if prerendered.is_some() {
+                    self.post_fx.shadow_frame.prerendered_casters
+                } else {
+                    0
+                };
+                let mut shadow_map_view = match (prerendered.is_some(), &self.post_fx.shadow_map) {
+                    (true, Some(img)) => img.view,
+                    _ => self.blank.view,
+                };
+                let mut has_shadow_map =
+                    prerendered.is_some() && rendered_casters > 0 && self.post_fx.shadow_map.is_some();
+                if let Some(ref mats) = shadow_mats {
+                    if cfg.shadow_map_active() {
+                        match self.render_shadow_map(&mats.shadow_shader, !has_shadow_map, is_indoor_baked) {
+                            Ok(Some((view, count))) => {
+                                shadow_map_view = view;
+                                rendered_casters = rendered_casters.saturating_add(count);
+                                has_shadow_map = rendered_casters > 0;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                log::warn!("3D shadow map pass skipped: {err}");
+                            }
+                        }
                     }
                 }
-            }
-        }
+                (
+                    camera_proj,
+                    sun_dir,
+                    is_indoor_baked,
+                    shadow_mats,
+                    rendered_casters,
+                    shadow_map_view,
+                    has_shadow_map,
+                )
+            };
+        let shadow_on = shadow_mats.is_some();
+        let shadow_snapshot = match (camera_proj, shadow_mats) {
+            (Some(camera_proj), Some(mats)) => Some(ShadowReplaySnapshot {
+                camera_proj,
+                mats,
+                sun_dir,
+                is_indoor_baked,
+                has_shadow_map,
+            }),
+            _ => None,
+        };
         let shadow_ubo = if shadow_on {
             Some(self.ensure_shadow_ubo()?)
         } else {
@@ -1896,7 +2004,9 @@ impl Hardware {
             .range(STATE_BUFFER_BYTES)];
 
         // 1. Auto-Focus + Live Sky-Tint + 3D-Scene Detector (1x1x1 single invocation, < 0.005 ms).
-        {
+        // Interpolated twin frames reuse the real frame's initialized state_buf verbatim so
+        // focus distance, sky tint, and 3D validity never drift between even and odd frames.
+        if !twin || !self.post_fx.state_initialized {
             let af_flags = (depth_is_linear as u32)
                 | ((reversed_depth as u32) << 1)
                 | ((z_target_active as u32) << 2);
@@ -1933,6 +2043,7 @@ impl Hardware {
                 self.device.cmd_push_constants(self.commands, p_autofocus.0, vk::ShaderStageFlags::COMPUTE, 0, &pc);
                 self.device.cmd_dispatch(self.commands, 1, 1, 1);
             }
+            self.post_fx.state_initialized = true;
         }
 
         // 2. Half-Res Scale-Invariant GTAO + Silhouette Rim + Colored SSGI Indirect Bounce.
@@ -2515,10 +2626,15 @@ impl Hardware {
             }
         }
 
+        if twin {
+            self.surfaces[color_idx].twin_changed();
+        } else {
+            self.surfaces[color_idx].replaced();
+        }
         self.reset_command_state();
         self.unfenced = true;
         self.barrier();
-        Ok(())
+        Ok(shadow_snapshot)
     }
 }
 

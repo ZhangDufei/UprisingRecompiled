@@ -10154,8 +10154,12 @@ impl App {
                         && !self.paused
                         && !game.kiu.pause_hidden
                         && !game.kiu.unified_hidden;
-                    let frontend_safe =
-                        kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                    // Never inject synthetic `OnClick(0x01)` (`fn_menu_dispatch_down`) on
+                    // frontend 3D menus for PC mouse hover: KIU's frontend buttons (already-
+                    // focused two-tap items, single-click controls, and weapon list rows)
+                    // confirm/activate immediately on `OnClick`, causing accidental auto-clicks
+                    // when moving the cursor. Keep Pause & Dialog highlight-only hover intact.
+                    let frontend_safe = false;
                     let clicking = self.mouse_down || input.touch.is_some();
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
                         self.menu_hover.mailbox_word(eligible, clicking, frontend_safe);

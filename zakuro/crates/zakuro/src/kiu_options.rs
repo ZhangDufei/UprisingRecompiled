@@ -6557,7 +6557,7 @@ fn tab_controls(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions
                 row(
                     ui,
                     "Menu mouse hover",
-                    "Highlight in-game menu buttons and dialogs automatically when hovering with the mouse cursor.",
+                    "Highlight in-game pause menus and confirmation dialogs when hovering with the mouse cursor (never auto-clicks frontend buttons).",
                     |ui| ui.checkbox(&mut settings.menu_mouse_hover, ""),
                 );
             }

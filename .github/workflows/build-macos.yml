@@ -1,0 +1,77 @@
+name: Build macOS (Apple Silicon)
+
+on:
+  push:
+    branches: [custom-kbm]
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "macOS target architecture"
+        type: choice
+        default: "arm64"
+        options:
+          - arm64
+          - x64
+          - universal
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    name: macOS Build (${{ github.event_name == 'workflow_dispatch' && inputs.arch || 'arm64' }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ github.event_name == 'workflow_dispatch' && inputs.arch || 'arm64' }}
+      APPLE_SKIP_NOTARIZE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MoltenVK (>= 1.3.0) and libusb
+        run: |
+          brew install molten-vk libusb
+          MVK_PREFIX="$(brew --prefix molten-vk)"
+          MVK_DYLIB="$MVK_PREFIX/lib/libMoltenVK.dylib"
+          if [[ ! -f "$MVK_DYLIB" ]]; then
+            echo "ERROR: Expected libMoltenVK.dylib at $MVK_DYLIB" >&2
+            exit 1
+          fi
+          echo "MOLTENVK_DYLIB=$MVK_DYLIB" >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ env.ARCH == 'universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || (env.ARCH == 'x64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin') }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ env.ARCH }}-custom-kbm
+
+      - name: Run native Apple Silicon unit tests
+        run: |
+          cargo test -p kiu-common --release
+          cargo test -p zakuro-aot --release
+          cargo test -p zakuro --release --lib settings::tests
+
+      - name: Build macOS .app bundle, DMG, and zip
+        run: |
+          chmod +x ./scripts/pc/build-macos.sh
+          ./scripts/pc/build-macos.sh --arch "${ARCH}"
+          ls -lh "build/pc/uprising-recompiled-macos-${ARCH}.dmg" "build/pc/uprising-recompiled-macos-${ARCH}.zip"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uprising-recompiled-macos-${{ env.ARCH }}-dmg
+          path: build/pc/uprising-recompiled-macos-*.dmg
+          retention-days: 90
+
+      - name: Upload macOS ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uprising-recompiled-macos-${{ env.ARCH }}-zip
+          path: build/pc/uprising-recompiled-macos-*.zip
+          retention-days: 90

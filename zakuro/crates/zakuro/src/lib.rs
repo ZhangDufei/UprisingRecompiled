@@ -2263,6 +2263,7 @@ struct App {
     /// center-warp (used on Windows for Precision Touchpad / `CursorMoved`-only infinite look).
     pending_cursor_warp: Option<(f32, f32)>,
     /// Last time the Windows cursor lock was verified alive during active battle aim.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     last_grab_check: Instant,
     /// true when the player manually turned mouse aim off with `1` until `2`/`3` or mode change.
     manual_aim_off: bool,
